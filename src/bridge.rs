@@ -145,7 +145,7 @@ fn handle(shared: &Shared, agent: &Sender<AgentCmd>, req: &Value) -> Value {
             let _ = agent.send(AgentCmd::Stop);
             json!({"ok": true})
         }
-        "observe" => match crate::capture::LiveFeed::primary_monitor().and_then(|m| Ok(m.capture_image()?)) {
+        "observe" => match crate::capture::grab_main() {
             Ok(mut img) => {
                 if shared.config.read().privacy.private_mode {
                     crate::capture::private::mask(&mut img);

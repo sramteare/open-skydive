@@ -16,6 +16,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+mod linux;
+
 #[derive(Clone)]
 pub struct Frame {
     pub jpeg: Arc<Vec<u8>>,
@@ -410,6 +413,15 @@ impl LiveFeed {
 
     /// Fallback: grab frames in a loop.
     fn poll_session(&self) {
+        // On Hyprland the frames come from `grab_main` (a `grim` grab of the
+        // input backend's target monitor): xcap's portal capture takes
+        // seconds per frame there and crops wrong. There is no xcap monitor
+        // to watch, so no `main_display_moved` check: the target monitor is
+        // followed by name inside `grab_main`.
+        #[cfg(target_os = "linux")]
+        if linux::hyprland() {
+            return self.poll_linux();
+        }
         let monitor = match Self::primary_monitor() {
             Ok(m) => m,
             Err(e) => {
@@ -436,6 +448,45 @@ impl LiveFeed {
                     self.shared.notice(format!(
                         "Screen capture failed: {e}. Grant Screen Recording permission."
                     ));
+                    std::thread::sleep(Duration::from_secs(1));
+                }
+            }
+            let fps = self.shared.config.read().capture.fps.max(1);
+            let period = Duration::from_millis(1000 / fps as u64);
+            if let Some(rest) = period.checked_sub(t.elapsed()) {
+                std::thread::sleep(rest);
+            }
+        }
+    }
+
+    /// The Linux Wayland polling loop: same loop and fps pacing as
+    /// [`LiveFeed::poll_session`], but the frames come from [`grab_main`]
+    /// (`grim` on the input backend's target monitor). There is no xcap
+    /// monitor, so no `main_display_moved` check: the target monitor is
+    /// followed by name inside `grab_main`.
+    ///
+    /// A failing grab reports through [`linux::FailureReporter`]: the notice
+    /// posts once when the failures start and again only after a grab has
+    /// succeeded in between, and the warning logs at most every 30 s.
+    #[cfg(target_os = "linux")]
+    fn poll_linux(&self) {
+        NO_DISPLAY.store(false, Ordering::SeqCst);
+        let mut reporter = linux::FailureReporter::new();
+        while self.wanted() {
+            let t = Instant::now();
+            match grab_main() {
+                Ok(img) => {
+                    self.ingest(img);
+                    reporter.succeed();
+                }
+                Err(e) => {
+                    let report = reporter.fail(t);
+                    if report.notice {
+                        self.shared.notice(linux::failure_notice(&e));
+                    }
+                    if report.warn {
+                        log::warn!("screen capture failed: {e:#}");
+                    }
                     std::thread::sleep(Duration::from_secs(1));
                 }
             }
@@ -523,6 +574,51 @@ impl LiveFeed {
             b.recent.pop_front();
         }
     }
+}
+
+/// The main display as one frame. On Hyprland, `grim` grabs the input
+/// backend's target monitor and there is no xcap fallback: the portal capture
+/// takes seconds per frame there and returns a wrongly cropped, offset image.
+/// Open Skydive's own windows (bar, chat window) are blanked from the frame
+/// on Hyprland, except the full-screen overlay. Everywhere else, xcap's
+/// primary monitor.
+pub fn grab_main() -> anyhow::Result<RgbaImage> {
+    #[cfg(target_os = "linux")]
+    if linux::hyprland() {
+        let Some(name) = crate::control::linux::target_output() else {
+            anyhow::bail!("cannot read Hyprland's monitor layout (hyprctl monitors failed)");
+        };
+        let mut img = linux::grab(&name)?;
+        // The model must not see our own windows; `own_windows` reads hyprctl
+        // at most every 500 ms and returns the rects with the target
+        // monitor's logical rect (see `linux::own_windows`).
+        let (mut rects, monitor) = linux::own_windows(&name);
+        // The rects are in logical points; the grab is at the monitor's
+        // physical size (grim runs without -s), so on a scaled monitor the
+        // image is larger than the logical rect and this scaling is the
+        // normal path. A scale-1 monitor's image matches the logical size
+        // (within a pixel), and the rects pass through unchanged.
+        let dw = img.width() as i64 - monitor.w.round() as i64;
+        let dh = img.height() as i64 - monitor.h.round() as i64;
+        if (dw.abs() > 1 || dh.abs() > 1) && monitor.w > 0.0 && monitor.h > 0.0 {
+            let sx = img.width() as f64 / monitor.w;
+            let sy = img.height() as f64 / monitor.h;
+            rects = rects
+                .iter()
+                .map(|&(x, y, w, h)| {
+                    let x0 = (x as f64 * sx).floor() as u32;
+                    let y0 = (y as f64 * sy).floor() as u32;
+                    let x1 = ((x + w) as f64 * sx).ceil() as u32;
+                    let y1 = ((y + h) as f64 * sy).ceil() as u32;
+                    (x0, y0, x1.saturating_sub(x0), y1.saturating_sub(y0))
+                })
+                .collect();
+        }
+        linux::blank_rects(&mut img, &rects);
+        return Ok(img);
+    }
+    let monitor = LiveFeed::primary_monitor()?;
+    Ok(monitor.capture_image()?)
 }
 
 /// Scale to `max_width`, JPEG-encode and fingerprint one frame.

@@ -655,6 +655,22 @@ pub fn transcribe_clip(cfg: &VoiceConfig, samples: &[f32], rate: u32) -> Result<
     }
 }
 
+/// The form field and value naming the spoken language. `gpt-transcribe`
+/// replaced `language` with a `languages` list and rejects regional codes
+/// other than Chinese ones, so "en-US" goes out as "en".
+fn language_field(model: &str, language: Option<&str>) -> Option<(&'static str, String)> {
+    let lang = language.map(str::trim).filter(|l| !l.is_empty())?;
+    if !model.trim().starts_with(crate::config::OPENAI_TRANSCRIBE_MODEL) {
+        return Some(("language", lang.to_string()));
+    }
+    let code = lang.replace('_', "-").to_lowercase();
+    let code = match code.as_str() {
+        "zh-cn" | "zh-tw" | "zh-hk" => code,
+        _ => code.split('-').next().unwrap_or_default().to_string(),
+    };
+    Some(("languages[]", code))
+}
+
 /// Linear resample to 16 kHz mono 16-bit WAV and send to an
 /// OpenAI-compatible transcription endpoint.
 fn transcribe(
@@ -673,8 +689,8 @@ fn transcribe(
         )
         .text("model", cfg.model.clone())
         .text("response_format", "json");
-    if let Some(lang) = &cfg.language {
-        form = form.text("language", lang.clone());
+    if let Some((field, lang)) = language_field(&cfg.model, cfg.language.as_deref()) {
+        form = form.text(field, lang);
     }
     let mut rb = http
         .post(crate::llm::endpoint(&cfg.base_url, "audio/transcriptions"))
@@ -1028,6 +1044,16 @@ pub fn resample(input: &[f32], from: u32, to: u32) -> Vec<f32> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_language_goes_in_the_field_the_model_takes() {
+        assert_eq!(language_field("whisper-1", Some("en-US")), Some(("language", "en-US".into())));
+        assert_eq!(language_field("gpt-transcribe", Some("en-US")), Some(("languages[]", "en".into())));
+        assert_eq!(language_field("gpt-transcribe", Some("fr")), Some(("languages[]", "fr".into())));
+        assert_eq!(language_field("gpt-transcribe", Some("zh_TW")), Some(("languages[]", "zh-tw".into())));
+        assert_eq!(language_field("gpt-transcribe", Some(" ")), None);
+        assert_eq!(language_field("gpt-transcribe", None), None);
+    }
+
     #[test]
     fn recent_words_keeps_the_tail() {
         assert_eq!(super::recent_words("a b c d e", 2), "d e");

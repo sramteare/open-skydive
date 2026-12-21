@@ -215,11 +215,12 @@ pub struct VoiceConfig {
     /// Manage Voices). With the API engine, e.g. "alloy" or "nova".
     pub tts_voice: Option<String>,
     /// Who speaks: `system` (macOS `say`, Linux `espeak`, Windows SAPI) or
-    /// `api`, an OpenAI-compatible `/audio/speech` server (OpenAI,
-    /// Kokoro-FastAPI, LocalAI, ...).
+    /// `api`, an OpenAI-compatible `/audio/speech` server (Kokoro-FastAPI,
+    /// LocalAI, ...). OpenAI's own speech models shut down on 6 Jan 2027.
     #[serde(default = "system_engine")]
     pub tts_engine: SpeechEngine,
-    /// Server for the API engine; defaults to `base_url`.
+    /// Server for the API engine; defaults to `base_url` unless that is
+    /// OpenAI (see [`VoiceConfig::tts_url`]).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tts_base_url: Option<String>,
     pub tts_model: String,
@@ -243,7 +244,7 @@ impl Default for VoiceConfig {
             api_key_env: "OPENAI_API_KEY".into(),
             api_key: None,
             api_key_file: None,
-            model: "whisper-1".into(),
+            model: OPENAI_TRANSCRIBE_MODEL.into(),
             language: None,
             early_start: true,
             pause_seconds: 0.7,
@@ -252,14 +253,57 @@ impl Default for VoiceConfig {
             tts_voice: None,
             tts_engine: SpeechEngine::System,
             tts_base_url: None,
-            tts_model: "gpt-4o-mini-tts".into(),
+            tts_model: DEFAULT_TTS_MODEL.into(),
             tts_api_key_env: None,
             tts_api_key_file: None,
         }
     }
 }
 
+/// OpenAI's model for recorded speech. It takes `languages`, not `language`.
+pub const OPENAI_TRANSCRIBE_MODEL: &str = "gpt-transcribe";
+/// The model name Kokoro-FastAPI answers to.
+pub const DEFAULT_TTS_MODEL: &str = "kokoro";
+/// OpenAI transcription models that shut down on 26 Feb 2027.
+const RETIRED_TRANSCRIBE: [&str; 3] = ["whisper-1", "gpt-4o-transcribe", "gpt-4o-mini-transcribe"];
+
+/// Whether `url` is OpenAI's own API, not a compatible server.
+pub fn is_openai(url: &str) -> bool {
+    reqwest::Url::parse(url.trim()).is_ok_and(|u| u.host_str() == Some("api.openai.com"))
+}
+
+/// OpenAI's `/audio/speech` models, all shut down on 6 Jan 2027. OpenAI has
+/// no model that replaces them on that endpoint.
+fn openai_speech_model(model: &str) -> bool {
+    let m = model.trim();
+    m.starts_with("gpt-4o-mini-tts") || m.starts_with("tts-1")
+}
+
 impl VoiceConfig {
+    /// Where the API engine sends text to be spoken: its own URL, or the
+    /// transcription server. OpenAI is only inherited for one of its own
+    /// speech models, so other setups don't send it replies it can't speak.
+    pub fn tts_url(&self) -> Option<String> {
+        if let Some(u) = self.tts_base_url.as_deref().map(str::trim).filter(|u| !u.is_empty()) {
+            return Some(u.to_string());
+        }
+        (!is_openai(&self.base_url) || openai_speech_model(&self.tts_model)).then(|| self.base_url.clone())
+    }
+
+    /// Settings are saved in full, so config files still name the models
+    /// that were the defaults. Swap the ones OpenAI is shutting down. The
+    /// same names on another server (LocalAI serves a `whisper-1`) stay.
+    fn replace_retired_models(&mut self) {
+        if is_openai(&self.base_url) && RETIRED_TRANSCRIBE.contains(&self.model.trim()) {
+            log::info!("voice: {} is being shut down, using {OPENAI_TRANSCRIBE_MODEL}", self.model);
+            self.model = OPENAI_TRANSCRIBE_MODEL.into();
+        }
+        // Never used: only the old default, saved along with everything else.
+        if self.tts_engine == SpeechEngine::System && openai_speech_model(&self.tts_model) {
+            self.tts_model = DEFAULT_TTS_MODEL.into();
+        }
+    }
+
     pub fn api_key(&self) -> Option<String> {
         key_from(&self.api_key, &self.api_key_env, &self.api_key_file)
     }
@@ -340,6 +384,26 @@ impl MouseSpeed {
     ];
 }
 
+/// What the guard does with a command about to run in a terminal. Covered
+/// where the focused window can be told — Hyprland and Sway ask the
+/// compositor, macOS the system — and elsewhere for the terminals the
+/// agent opened itself (see `track_terminal` in `agent`). Off unless the
+/// user turns it on; it works on macOS too. With
+/// `behavior.confirm_sends` off, `confirm` counts down like `review`: the
+/// review only waits for an explicit OK while `confirm_sends` is on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum TerminalGuard {
+    /// Wait for an explicit OK, showing the command.
+    Confirm,
+    /// Pause with a countdown, showing the command.
+    Review,
+    /// Run terminal commands without checking. The default: the guard is
+    /// opt-in.
+    #[default]
+    Off,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct BehaviorConfig {
@@ -351,6 +415,10 @@ pub struct BehaviorConfig {
     /// Sending, posting, paying and permanent deletes wait for an explicit
     /// OK instead of counting down.
     pub confirm_sends: bool,
+    /// Commands run in a terminal (typed into a terminal window, then
+    /// Enter): wait for an OK showing the command, pause with a countdown,
+    /// or don't check. Off by default; works on macOS too.
+    pub terminal_guard: TerminalGuard,
     pub max_turns: u32,
     /// Opens the bar, or stops a running session.
     pub hotkey: String,
@@ -385,6 +453,7 @@ impl Default for BehaviorConfig {
             mouse_speed: MouseSpeed::Normal,
             review_seconds: 3.0,
             confirm_sends: true,
+            terminal_guard: TerminalGuard::Off,
             max_turns: 200,
             hotkey: "cmd+shift+space".into(),
             open_chat_on_launch: true,
@@ -438,6 +507,11 @@ pub struct PrivacyConfig {
     /// Private mode: frames sent to models show only the app in front (and
     /// the menu bar); other apps' windows are blacked out.
     pub private_mode: bool,
+    /// A development and testing tool, set by hand in config.toml
+    /// (`[privacy] log_commands = true`): keep commands.jsonl, every command
+    /// run in a terminal and what happened to it. Off by default; the file
+    /// is readable only by its owner.
+    pub log_commands: bool,
 }
 
 impl Default for PrivacyConfig {
@@ -445,6 +519,7 @@ impl Default for PrivacyConfig {
         Self {
             save_transcripts: true,
             private_mode: false,
+            log_commands: false,
         }
     }
 }
@@ -701,8 +776,20 @@ impl Config {
             }
             cfg
         };
+        cfg.replace_retired_models();
         cfg.apply_env();
         Ok(cfg)
+    }
+
+    /// Move settings saved with a model that is being shut down to its
+    /// replacement.
+    fn replace_retired_models(&mut self) {
+        self.voice.replace_retired_models();
+        let r = &mut self.realtime;
+        if r.provider == RealtimeProvider::OpenAi && r.model.as_deref().map(str::trim) == Some("gpt-realtime") {
+            log::info!("realtime: gpt-realtime is being shut down, using the default model");
+            r.model = None;
+        }
     }
 
     pub fn save(&self) -> Result<()> {
@@ -817,6 +904,75 @@ mod tests {
             }
         }
         assert!(n >= 5);
+    }
+
+    #[test]
+    fn old_configs_load_with_the_terminal_guard_defaults() {
+        // A config file written before terminal_guard and log_commands
+        // existed: the new keys are missing, the defaults stand.
+        let text = "[model]\nname = \"hermes4\"\n\n[behavior]\nspeed = \"default\"\nconfirm_sends = true\n\n[privacy]\nsave_transcripts = true\n";
+        let cfg: Config = toml::from_str(text).unwrap();
+        assert_eq!(cfg.behavior.terminal_guard, TerminalGuard::Off);
+        assert!(!cfg.privacy.log_commands);
+        assert!(cfg.behavior.confirm_sends);
+    }
+
+    #[test]
+    fn terminal_guard_parses_its_strings() {
+        for (s, want) in [
+            ("confirm", TerminalGuard::Confirm),
+            ("review", TerminalGuard::Review),
+            ("off", TerminalGuard::Off),
+        ] {
+            let cfg: Config = toml::from_str(&format!("[behavior]\nterminal_guard = \"{s}\"\n")).unwrap();
+            assert_eq!(cfg.behavior.terminal_guard, want, "{s}");
+            let back = toml::to_string_pretty(&cfg.behavior).unwrap();
+            assert!(back.contains(&format!("terminal_guard = \"{s}\"")), "{back}");
+        }
+        let cfg: Config = toml::from_str("[privacy]\nlog_commands = false\n").unwrap();
+        assert!(!cfg.privacy.log_commands);
+    }
+
+    #[test]
+    fn saved_openai_models_that_are_shutting_down_are_replaced() {
+        let load = |text: &str| {
+            let mut c: Config = toml::from_str(text).unwrap();
+            c.replace_retired_models();
+            c
+        };
+        // What every config file saved before this looks like.
+        let c = load(
+            "[voice]\nbase_url = \"https://api.openai.com/v1\"\nmodel = \"whisper-1\"\n\
+             tts_engine = \"system\"\ntts_model = \"gpt-4o-mini-tts\"\n\
+             [realtime]\nprovider = \"openai\"\nmodel = \"gpt-realtime\"\n",
+        );
+        assert_eq!(c.voice.model, "gpt-transcribe");
+        assert_eq!(c.voice.tts_model, "kokoro");
+        assert_eq!(c.realtime.model, None);
+        // The same names on another server are that server's own models.
+        let c = load("[voice]\nbase_url = \"http://localhost:8080/v1\"\nmodel = \"whisper-1\"\n");
+        assert_eq!(c.voice.model, "whisper-1");
+        // An OpenAI voice in use keeps working until OpenAI turns it off.
+        let c = load("[voice]\ntts_engine = \"api\"\ntts_model = \"gpt-4o-mini-tts\"\n");
+        assert_eq!(c.voice.tts_model, "gpt-4o-mini-tts");
+        assert_eq!(c.voice.tts_url().as_deref(), Some("https://api.openai.com/v1"));
+    }
+
+    #[test]
+    fn the_speech_server_is_not_openai_by_default() {
+        let mut v = VoiceConfig { tts_engine: SpeechEngine::Api, ..VoiceConfig::default() };
+        assert!(is_openai(&v.base_url));
+        assert_eq!(v.tts_url(), None);
+        v.tts_base_url = Some("  ".into());
+        assert_eq!(v.tts_url(), None);
+        v.tts_base_url = Some("http://localhost:8880/v1".into());
+        assert_eq!(v.tts_url().as_deref(), Some("http://localhost:8880/v1"));
+        // One server for both, as before.
+        v.tts_base_url = None;
+        v.base_url = "http://localhost:8080/v1".into();
+        assert_eq!(v.tts_url().as_deref(), Some("http://localhost:8080/v1"));
+        assert!(!is_openai("https://api.openai.com.example.org/v1"));
+        assert!(!is_openai("https://api.groq.com/openai/v1"));
     }
 
     #[test]

@@ -33,6 +33,9 @@ shows it.
 
 Never repeat the identical click a third time. After two misses, change the
 approach:
+- If you don't know how the app or the desktop does this, **search the web**
+  for it (`open_url` with a search for "<app> how to <task>") and read the
+  answer before trying again.
 - Use the **keyboard**: `tab` to it and `enter`/`space`, or the app's
   shortcut (Gmail: `c` compose, `r` reply, `cmd+enter` send; most apps:
   `cmd+n`, `cmd+s`, `cmd+w`, `cmd+f`).

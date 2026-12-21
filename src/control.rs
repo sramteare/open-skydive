@@ -12,12 +12,26 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+#[cfg(target_os = "linux")]
+pub(crate) mod linux;
+
 pub struct Controller {
-    enigo: Enigo,
+    backend: Backend,
     shared: Arc<Shared>,
     /// Screen size and when it was read: asked for on every action, so
     /// cached (displays rarely change mid-task).
     screen: std::cell::Cell<Option<((i32, i32), Instant)>>,
+}
+
+/// The input backend: enigo everywhere, plus a uinput virtual device on Linux
+/// Wayland, where enigo cannot drive native windows. The uinput variant is a
+/// handle to the process-wide device shared by every Controller; Enigo is the
+/// large variant, hence the allow.
+#[allow(clippy::large_enum_variant)]
+enum Backend {
+    Enigo(Enigo),
+    #[cfg(target_os = "linux")]
+    Uinput(std::sync::Arc<std::sync::Mutex<linux::Uinput>>),
 }
 
 /// Raised when the user stops or takes over mid-action.
@@ -50,13 +64,46 @@ impl Drop for BusyGuard<'_> {
 
 impl Controller {
     pub fn new(shared: Arc<Shared>) -> Result<Self> {
+        let backend = Self::make_backend()?;
+        Ok(Self {
+            backend,
+            shared,
+            screen: std::cell::Cell::new(None),
+        })
+    }
+
+    /// On Linux Wayland, prefer the uinput virtual device (enigo cannot drive
+    /// native Wayland windows there); `OPEN_SKYDIVE_INPUT=enigo` forces enigo.
+    #[cfg(target_os = "linux")]
+    fn make_backend() -> Result<Backend> {
+        let wayland = std::env::var("WAYLAND_DISPLAY").unwrap_or_default();
+        let force_enigo = std::env::var("OPEN_SKYDIVE_INPUT").is_ok_and(|v| v == "enigo");
+        if !wayland.is_empty() && !force_enigo {
+            match linux::shared() {
+                Ok(dev) => {
+                    log::info!("input backend: uinput virtual device");
+                    return Ok(Backend::Uinput(dev));
+                }
+                Err(e) => {
+                    log::warn!("uinput backend unavailable ({e}); falling back to enigo");
+                }
+            }
+        }
+        Ok(Backend::Enigo(Self::new_enigo()?))
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    fn make_backend() -> Result<Backend> {
+        Ok(Backend::Enigo(Self::new_enigo()?))
+    }
+
+    fn new_enigo() -> Result<Enigo> {
         let settings = Settings {
             release_keys_when_dropped: true,
             open_prompt_to_get_permissions: true,
             ..Settings::default()
         };
-        let enigo = Enigo::new(&settings).map_err(|e| anyhow!("input control unavailable: {e}"))?;
-        Ok(Self { enigo, shared, screen: std::cell::Cell::new(None) })
+        Enigo::new(&settings).map_err(|e| anyhow!("input control unavailable: {e}"))
     }
 
     /// Main display size in points (the coordinate space of all actions).
@@ -66,13 +113,24 @@ impl Controller {
         {
             return size;
         }
-        let size = self.enigo.main_display().unwrap_or((1440, 900));
+        let size = match &self.backend {
+            Backend::Enigo(enigo) => enigo.main_display().unwrap_or((1440, 900)),
+            #[cfg(target_os = "linux")]
+            Backend::Uinput(u) => u
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .screen_size(),
+        };
         self.screen.set(Some((size, Instant::now())));
         size
     }
 
     pub fn cursor(&self) -> (i32, i32) {
-        self.enigo.location().unwrap_or((0, 0))
+        match &self.backend {
+            Backend::Enigo(enigo) => enigo.location().unwrap_or((0, 0)),
+            #[cfg(target_os = "linux")]
+            Backend::Uinput(u) => u.lock().unwrap_or_else(|e| e.into_inner()).cursor(),
+        }
     }
 
     fn check(&self) -> Result<()> {
@@ -89,6 +147,115 @@ impl Controller {
     fn clamp(&self, x: i32, y: i32) -> (i32, i32) {
         let (w, h) = self.screen_size();
         (x.clamp(0, (w - 1).max(0)), y.clamp(0, (h - 1).max(0)))
+    }
+
+    // Backend dispatch: every direct call into the input backend goes through
+    // one of these, so the public API above does not change with the backend.
+    // They take the `backend` field by reference rather than `&mut self`,
+    // because the callers hold a BusyGuard, which borrows `self.shared`.
+
+    fn raw_move(backend: &mut Backend, x: i32, y: i32) -> Result<()> {
+        match backend {
+            Backend::Enigo(enigo) => enigo
+                .move_mouse(x, y, Coordinate::Abs)
+                .map_err(|e| anyhow!("move: {e}")),
+            #[cfg(target_os = "linux")]
+            Backend::Uinput(u) => u
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .move_to(x, y),
+        }
+    }
+
+    fn raw_button(backend: &mut Backend, button: Button, direction: Direction) -> Result<()> {
+        match backend {
+            Backend::Enigo(enigo) => enigo
+                .button(button, direction)
+                .map_err(|e| anyhow!("button: {e}")),
+            #[cfg(target_os = "linux")]
+            Backend::Uinput(u) => {
+                let mut dev = u.lock().unwrap_or_else(|e| e.into_inner());
+                match direction {
+                    Direction::Press => dev.button(button, true),
+                    Direction::Release => dev.button(button, false),
+                    Direction::Click => {
+                        dev.button(button, true)?;
+                        dev.button(button, false)
+                    }
+                }
+            }
+        }
+    }
+
+    fn raw_click(
+        backend: &mut Backend,
+        x: i32,
+        y: i32,
+        button: Button,
+        count: u32,
+    ) -> Result<()> {
+        match backend {
+            Backend::Enigo(enigo) => fast::click(enigo, x, y, button, count),
+            #[cfg(target_os = "linux")]
+            Backend::Uinput(u) => u
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .click(x, y, button, count),
+        }
+    }
+
+    fn raw_scroll(backend: &mut Backend, dx: i32, dy: i32) -> Result<()> {
+        match backend {
+            Backend::Enigo(enigo) => {
+                if dy != 0 {
+                    enigo
+                        .scroll(dy, Axis::Vertical)
+                        .map_err(|e| anyhow!("scroll: {e}"))?;
+                }
+                if dx != 0 {
+                    enigo
+                        .scroll(dx, Axis::Horizontal)
+                        .map_err(|e| anyhow!("scroll: {e}"))?;
+                }
+                Ok(())
+            }
+            #[cfg(target_os = "linux")]
+            Backend::Uinput(u) => u
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .scroll(dx, dy),
+        }
+    }
+
+    fn raw_key(backend: &mut Backend, key: Key, direction: Direction) -> Result<()> {
+        match backend {
+            Backend::Enigo(enigo) => enigo
+                .key(key, direction)
+                .map_err(|e| anyhow!("key: {e}")),
+            #[cfg(target_os = "linux")]
+            Backend::Uinput(u) => {
+                let mut dev = u.lock().unwrap_or_else(|e| e.into_inner());
+                match direction {
+                    Direction::Press => dev.key(key, true),
+                    Direction::Release => dev.key(key, false),
+                    Direction::Click => {
+                        dev.key(key, true)?;
+                        dev.key(key, false)
+                    }
+                }
+            }
+        }
+    }
+
+    fn raw_text(backend: &mut Backend, text: &str) -> Result<()> {
+        match backend {
+            Backend::Enigo(enigo) => enigo.text(text).map_err(|e| anyhow!("type: {e}")),
+            #[cfg(target_os = "linux")]
+            Backend::Uinput(u) => u
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .text(text),
+        }
     }
 
     pub fn move_to(&mut self, x: i32, y: i32) -> Result<()> {
@@ -112,9 +279,7 @@ impl Controller {
                 let e = ease_in_out(t);
                 let cx = sx as f32 + (x - sx) as f32 * e;
                 let cy = sy as f32 + (y - sy) as f32 * e;
-                self.enigo
-                    .move_mouse(cx.round() as i32, cy.round() as i32, Coordinate::Abs)
-                    .map_err(|e| anyhow!("move: {e}"))?;
+                Self::raw_move(&mut self.backend, cx.round() as i32, cy.round() as i32)?;
                 self.shared.set_agent_pos(cx.round() as i32, cy.round() as i32);
                 if t >= 1.0 {
                     break;
@@ -125,9 +290,7 @@ impl Controller {
                 std::thread::sleep(Duration::from_millis(8));
             }
         }
-        self.enigo
-            .move_mouse(x, y, Coordinate::Abs)
-            .map_err(|e| anyhow!("move: {e}"))?;
+        Self::raw_move(&mut self.backend, x, y)?;
         self.shared.set_agent_pos(x, y);
         self.shared.repaint();
         Ok(())
@@ -142,7 +305,7 @@ impl Controller {
         // button press goes where the OS thinks the cursor is (it can lag
         // the move) and is counted as a double-click when it follows the
         // previous click within the double-click time, wherever that was.
-        fast::click(&mut self.enigo, x, y, button, count.clamp(1, 3))
+        Self::raw_click(&mut self.backend, x, y, button, count.clamp(1, 3))
     }
 
     /// Reflex-speed click: jump straight to (x, y) and click there, with no
@@ -155,7 +318,7 @@ impl Controller {
         let (x, y) = self.clamp(x, y);
         let _busy = BusyGuard::new(&self.shared);
         self.shared.set_agent_pos(x, y);
-        fast::click(&mut self.enigo, x, y, button, count.clamp(1, 3))
+        Self::raw_click(&mut self.backend, x, y, button, count.clamp(1, 3))
     }
 
     /// Reflex-speed hover: jump straight to (x, y).
@@ -164,9 +327,7 @@ impl Controller {
         let (x, y) = self.clamp(x, y);
         let _busy = BusyGuard::new(&self.shared);
         self.shared.set_agent_pos(x, y);
-        self.enigo
-            .move_mouse(x, y, Coordinate::Abs)
-            .map_err(|e| anyhow!("move: {e}"))
+        Self::raw_move(&mut self.backend, x, y)
     }
 
     pub fn drag(&mut self, from: (i32, i32), to: (i32, i32)) -> Result<()> {
@@ -174,17 +335,13 @@ impl Controller {
         self.check()?;
         {
             let _busy = BusyGuard::new(&self.shared);
-            self.enigo
-                .button(Button::Left, Direction::Press)
-                .map_err(|e| anyhow!("drag: {e}"))?;
+            Self::raw_button(&mut self.backend, Button::Left, Direction::Press)?;
         }
         std::thread::sleep(Duration::from_millis(60));
         let r = self.move_to(to.0, to.1);
         std::thread::sleep(Duration::from_millis(60));
         let _busy = BusyGuard::new(&self.shared);
-        self.enigo
-            .button(Button::Left, Direction::Release)
-            .map_err(|e| anyhow!("drag: {e}"))?;
+        Self::raw_button(&mut self.backend, Button::Left, Direction::Release)?;
         r
     }
 
@@ -192,17 +349,7 @@ impl Controller {
         self.move_to(x, y)?;
         self.check()?;
         let _busy = BusyGuard::new(&self.shared);
-        if dy != 0 {
-            self.enigo
-                .scroll(dy, Axis::Vertical)
-                .map_err(|e| anyhow!("scroll: {e}"))?;
-        }
-        if dx != 0 {
-            self.enigo
-                .scroll(dx, Axis::Horizontal)
-                .map_err(|e| anyhow!("scroll: {e}"))?;
-        }
-        Ok(())
+        Self::raw_scroll(&mut self.backend, dx, dy)
     }
 
     /// Type text, in chunks so a stop takes effect quickly.
@@ -220,12 +367,10 @@ impl Controller {
             // Newlines go through as Return so they work in every app.
             for (i, line) in s.split('\n').enumerate() {
                 if i > 0 {
-                    self.enigo
-                        .key(Key::Return, Direction::Click)
-                        .map_err(|e| anyhow!("type: {e}"))?;
+                    Self::raw_key(&mut self.backend, Key::Return, Direction::Click)?;
                 }
                 if !line.is_empty() {
-                    self.enigo.text(line).map_err(|e| anyhow!("type: {e}"))?;
+                    Self::raw_text(&mut self.backend, line)?;
                 }
             }
         }
@@ -243,21 +388,26 @@ impl Controller {
             // Not on the ANSI table: a lone character is typed as text (no
             // layout lookup); with modifiers it cannot be pressed safely.
             if keys.len() == 1 {
-                return self.enigo.text(&c.to_string()).map_err(|e| anyhow!("key: {e}"));
+                return Self::raw_text(&mut self.backend, &c.to_string());
             }
             bail!("cannot press {combo:?}: {c:?} is not on a US keyboard");
         }
         let (mods, main) = keys.split_at(keys.len() - 1);
-        for m in mods {
-            self.enigo
-                .key(*m, Direction::Press)
-                .map_err(|e| anyhow!("key: {e}"))?;
+        for (i, m) in mods.iter().enumerate() {
+            if let Err(e) = Self::raw_key(&mut self.backend, *m, Direction::Press) {
+                // Release the modifiers pressed so far, in reverse order,
+                // ignoring release errors, then report the failure.
+                for held in mods[..i].iter().rev() {
+                    let _ = Self::raw_key(&mut self.backend, *held, Direction::Release);
+                }
+                return Err(e);
+            }
         }
-        let r = self.enigo.key(main[0], Direction::Click);
+        let r = Self::raw_key(&mut self.backend, main[0], Direction::Click);
         for m in mods.iter().rev() {
-            let _ = self.enigo.key(*m, Direction::Release);
+            let _ = Self::raw_key(&mut self.backend, *m, Direction::Release);
         }
-        r.map_err(|e| anyhow!("key: {e}"))?;
+        r?;
         Ok(())
     }
 }

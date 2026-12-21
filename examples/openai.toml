@@ -22,4 +22,4 @@ coordinate_space = "image"
 enabled = true
 base_url = "https://api.openai.com/v1"
 api_key_env = "OPENAI_API_KEY"
-model = "whisper-1"
+model = "gpt-transcribe"

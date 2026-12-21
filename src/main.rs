@@ -14,6 +14,7 @@ mod bridge;
 mod ax;
 mod bench;
 mod capture;
+mod commands;
 mod config;
 mod control;
 mod decider;
@@ -43,6 +44,7 @@ mod ui;
 mod usage;
 mod voice;
 mod watch;
+mod windows;
 
 use std::sync::Arc;
 
@@ -170,7 +172,7 @@ fn main() -> anyhow::Result<()> {
                     let request = std::env::var("AX_REQUEST").unwrap_or_default();
                     let t = std::time::Instant::now();
                     let c = decider::settle(cfg.as_ref(), &request, &target, (x, y), under, all, check, display, || {
-                        let img = capture::LiveFeed::primary_monitor().ok()?.capture_image().ok()?;
+                        let img = capture::grab_main().ok()?;
                         Some(capture::encode_frame(&img, 1280, 80).jpeg)
                     });
                     println!("decider check={c:?} in {:?}", t.elapsed());
@@ -207,7 +209,7 @@ fn main() -> anyhow::Result<()> {
             "--screenshot" => {
                 // Test aid: the main display, scaled like a live frame.
                 let path = args.next().ok_or_else(|| anyhow::anyhow!("--screenshot PATH"))?;
-                let img = capture::LiveFeed::primary_monitor()?.capture_image()?;
+                let img = capture::grab_main()?;
                 let f = capture::encode_frame(&img, 1280, 80);
                 std::fs::write(&path, &f.jpeg[..])?;
                 println!("{path} {}x{}", f.width, f.height);

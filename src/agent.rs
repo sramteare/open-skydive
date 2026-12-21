@@ -23,6 +23,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 mod live;
+#[cfg(target_os = "linux")]
+mod linux_apps;
 
 #[derive(Debug, Clone)]
 pub enum AgentCmd {
@@ -134,6 +136,19 @@ pub struct Agent {
     /// When the agent last typed text: a "Reply" or "Comment" click after
     /// it posts that text.
     typed_at: Option<Instant>,
+    /// The command line typed into the focused terminal since its last
+    /// Enter: what the terminal guard checks when Enter (or a typed
+    /// newline) runs it.
+    term_line: guard::TermLine,
+    /// The terminal `term_line` belongs to: when a different terminal is
+    /// focused, the line is reset before it is touched again.
+    term_app: Option<String>,
+    /// The terminal the agent opened itself (see `track_terminal`), for
+    /// desktops the compositor can't be asked: what the terminal guard
+    /// falls back to when `focused_class` is None. Kept across clicks;
+    /// cleared when the agent opens, quits or emails something else, or a
+    /// new task starts.
+    opened_terminal: Option<String>,
 }
 
 /// Opening or quitting the same thing again and again is a loop: the model
@@ -253,6 +268,9 @@ pub fn spawn(shared: Arc<Shared>, feed: Arc<LiveFeed>, usage: Arc<Usage>) -> Sen
                 refused_click: None,
                 confirmed: false,
                 typed_at: None,
+                term_line: guard::TermLine::default(),
+                term_app: None,
+                opened_terminal: None,
             };
             agent.main_loop();
         })
@@ -291,6 +309,9 @@ impl Agent {
                 AgentCmd::Message(t) if self.instant(&t) => {}
                 AgentCmd::Message(t) | AgentCmd::FromApp(t) => {
                     self.repeats.user_asked(&t);
+                    // A new task starts: the terminal note of the last one
+                    // is no guide to this one.
+                    self.opened_terminal = None;
                     self.pending.push(t);
                     // Let quick follow-up phrases arrive in the same turn.
                     while let Ok(AgentCmd::Message(more)) = self.rx.try_recv() {
@@ -428,6 +449,10 @@ impl Agent {
         self.history.clear();
         self.pending.clear();
         self.force_hermes = false;
+        // A new task: the line is not known, not known-empty.
+        self.term_line.reset();
+        self.term_app = None;
+        self.opened_terminal = None;
         let save = self.shared.config.read().privacy.save_transcripts;
         self.transcript = Transcript::new(save);
         let mut ui = self.shared.ui.lock();
@@ -736,7 +761,7 @@ impl Agent {
             let active_skills = skills::active(&cfg.skills);
             let mut system = self.system_prompt(cfg, &brain_cfg, use_eyes);
             system.push_str(&extensions_prompt(&active_skills, false));
-            let mut specs = tools::specs();
+            let mut specs = tools::offered_specs();
             specs.extend(extension_specs(&active_skills));
             self.shared.set_status(Status::Thinking);
 
@@ -1098,6 +1123,12 @@ fn instructions(
             )
         };
         let coords = coordinate_rules(space, w, h);
+        let windows_hint = if crate::windows::available() {
+            "- On Linux, call list_windows instead of opening a terminal when you need to know which \
+             windows exist, where they are, or why one stays on top.\n"
+        } else {
+            ""
+        };
         // In a voice call every word is spoken and the next step waits for
         // it: announcing a step and then confirming it doubles the time and
         // sounds like the request read back. In chat, a line per turn is
@@ -1152,7 +1183,7 @@ fn instructions(
              - Before anything that sends a message/email/post, submits a form or payment, \
                makes a purchase, shares, or permanently deletes, set \"sensitive\": true and a \
                short \"reason\"; the user gets a few seconds to review.\n\
-             {finish}- Open Skydive's own control bar and overlay are not visible in the frames.\n\
+             {finish}{windows_hint}- Open Skydive's own control bar and overlay are not visible in the frames.\n\
              - Overlay colours can be changed with set_overlay_style when the user asks.\n\
              - For fast, repetitive visual reactions (games, \"click X whenever it appears\", \
                waiting for a button to appear and then clicking it) use reflex: it watches the \
@@ -1565,6 +1596,134 @@ impl Agent {
         }
     }
 
+    /// The terminal this action would type into: the focused app when it
+    /// is a terminal — or, where the desktop can't be asked (GNOME, KDE,
+    /// ...), the terminal the agent opened itself (`track_terminal`).
+    fn terminal_app(&self) -> Option<String> {
+        match crate::apps::focused_class().as_deref() {
+            Some(class) if guard::is_terminal(class) => Some(class.to_string()),
+            None => self.opened_terminal.clone(),
+            _ => None,
+        }
+    }
+
+    /// The terminal guard: when the focused app is a terminal — or, where
+    /// the desktop can't be asked, the terminal the agent opened itself
+    /// (`track_terminal`) — and this action runs what is on its line
+    /// (Enter, or typed text with a newline), the command is checked
+    /// against `behavior.terminal_guard`. Also keeps `term_line`: text
+    /// typed into a terminal is part of the next command's line, any other
+    /// key may edit it, and an Enter (or a newline) empties it. Returns the
+    /// verdict to apply and, when the guard saw a command, its app and
+    /// command for `commands.jsonl`. A review or confirm from an earlier
+    /// check keeps its verdict, with the command appended to its reason.
+    fn terminal_verdict(&mut self, planned: &tools::Planned, verdict: Verdict) -> (Verdict, Option<(String, String)>) {
+        // Blocked text never reaches the terminal, so it never joins the line.
+        if matches!(verdict, Verdict::Block(_)) {
+            return (verdict, None);
+        }
+        let Some(app) = self.terminal_app() else {
+            // No terminal focused: typed text went elsewhere, so the line
+            // is no longer known.
+            if matches!(planned.action, Action::Type { .. }) {
+                self.term_line.reset();
+                self.term_app = None;
+            }
+            return (verdict, None);
+        };
+        // The line belongs to one terminal: a different one starts fresh.
+        if self.term_app.as_deref() != Some(app.as_str()) {
+            self.term_line.reset();
+            self.term_app = Some(app.clone());
+        }
+        match &planned.action {
+            Action::Type { text } => {
+                let Some(cmd) = self.term_line.feed_type(text) else {
+                    // Typed text without a newline: part of the next command's line.
+                    return (verdict, None);
+                };
+                self.judge_terminal(&app, cmd, verdict)
+            }
+            Action::Key { combo } => {
+                if !guard::terminal_runs(&planned.action) {
+                    // Any other key edits the line: it may no longer match
+                    // what was typed.
+                    self.term_line.key(combo);
+                    return (verdict, None);
+                }
+                let cmd = self.term_line.enter();
+                self.judge_terminal(&app, cmd, verdict)
+            }
+            _ => (verdict, None),
+        }
+    }
+
+    fn terminal_guard(&self) -> crate::config::TerminalGuard {
+        self.shared.config.read().behavior.terminal_guard
+    }
+
+    /// See [`judge_command`].
+    fn judge_terminal(&self, app: &str, cmd: String, verdict: Verdict) -> (Verdict, Option<(String, String)>) {
+        judge_command(self.terminal_guard(), app, cmd, verdict)
+    }
+
+    /// A command blocked while a terminal is focused: the guard saw it, it
+    /// never ran. The line typed before it is part of the command.
+    fn terminal_blocked(&mut self, planned: &tools::Planned) {
+        let Action::Type { text } = &planned.action else {
+            return;
+        };
+        let Some(app) = crate::apps::focused_class().filter(|a| guard::is_terminal(a)) else {
+            return;
+        };
+        let cmd = self.term_line.blocked_with(text);
+        self.terminal_outcome(&app, &cmd, "blocked");
+    }
+
+    /// One line in commands.jsonl for a command the guard saw, and a line
+    /// in the transcript, if the user keeps them.
+    fn terminal_outcome(&mut self, app: &str, cmd: &str, outcome: &str) {
+        if !self.shared.config.read().privacy.log_commands {
+            return;
+        }
+        crate::commands::record(&crate::commands::Entry {
+            at: crate::timings::now(),
+            app: app.to_string(),
+            command: cmd.to_string(),
+            outcome: outcome.to_string(),
+        });
+        self.log("terminal", &format!("{outcome}: {cmd}"));
+    }
+
+    /// A cancelled command must not stay on the terminal's line: ctrl+u
+    /// kills the whole line in bash, zsh and fish (cursor at the end), so
+    /// the cancelled command cannot be run later by a stray Enter. Only
+    /// sends when the terminal `app` is still the focused one (checked the
+    /// same way `terminal_verdict` picks `app`), so the keys never go to
+    /// another program. Returns true when ctrl+u was sent. A line with no
+    /// edits is known-empty again afterwards; an edited one stays unknown.
+    fn clear_terminal_line(&mut self, app: &str) -> bool {
+        let focused = self.terminal_app();
+        if focused.as_deref() != Some(app) {
+            // The keys would go to another program: the line is not known.
+            self.term_line.reset();
+            return false;
+        }
+        let Ok(ctl) = self.ctl_mut() else {
+            self.term_line.reset();
+            return false;
+        };
+        if ctl.key_combo("ctrl+u").is_ok() {
+            // The line's own ctrl+u decides: a clean line stays known-empty,
+            // an edited one stays unknown (see `TermLine::key`).
+            self.term_line.key("ctrl+u");
+            true
+        } else {
+            self.term_line.reset();
+            false
+        }
+    }
+
     /// Settings › Behavior › "Wait for my OK…". Off turns every check
     /// added with it off too (the real button, Return to send, Reply after
     /// typing), so a misfire can be switched off at once.
@@ -1652,11 +1811,18 @@ impl Agent {
             },
             v => v,
         };
+        // A command about to run in a terminal: check the line against
+        // `terminal_guard`, and keep the line for the audit log.
+        let (verdict, term) = self.terminal_verdict(&planned, verdict);
+        // A confirm waits for an explicit OK; a review that counts out runs
+        // without one (as does the guard being off).
+        let explicit = matches!(verdict, Verdict::Confirm(_)) && self.confirm_sends();
         let (reason, waits) = match verdict {
             Verdict::Allow => (None, false),
             Verdict::Block(why) => {
                 self.shared.push_feed(FeedKind::Error, why.clone());
                 self.log("blocked", &format!("{desc}: {why}"));
+                self.terminal_blocked(&planned);
                 return (why, After::Continue);
             }
             Verdict::Review(reason) => (Some(reason), false),
@@ -1664,17 +1830,43 @@ impl Agent {
         };
         if let Some(reason) = reason {
             match self.review(&desc, &reason, waits) {
-                ReviewOutcome::Approved => self.confirmed = true,
+                ReviewOutcome::Approved => {
+                    self.confirmed = true;
+                    if let Some((app, cmd)) = term {
+                        self.terminal_outcome(&app, &cmd, if explicit { "approved" } else { "allowed" });
+                    }
+                }
                 ReviewOutcome::Cancelled => {
                     self.shared.push_feed(FeedKind::System, format!("Cancelled: {reason}"));
                     self.log("review", &format!("cancelled: {reason}"));
+                    if let Some((app, cmd)) = term {
+                        self.terminal_outcome(&app, &cmd, "cancelled");
+                        if self.terminal_guard() == crate::config::TerminalGuard::Off {
+                            // Off sends no keys of its own. The command is
+                            // still on the line, so the line is not known.
+                            self.term_line.reset();
+                        } else if self.clear_terminal_line(&app) {
+                            return (
+                                "The user cancelled this action during review, and the command was cleared from the terminal's line. Do not retry it unless they ask.".into(),
+                                After::Continue,
+                            );
+                        }
+                    }
                     return (
                         "The user cancelled this action during review. Do not retry it unless they ask.".into(),
                         After::Continue,
                     );
                 }
-                ReviewOutcome::Stopped => return ("stopped by the user".into(), After::Interrupt),
+                ReviewOutcome::Stopped => {
+                    if let Some((app, cmd)) = term {
+                        self.terminal_outcome(&app, &cmd, "stopped");
+                    }
+                    return ("stopped by the user".into(), After::Interrupt);
+                }
             }
+        } else if let Some((app, cmd)) = term {
+            // Allowed at once: the guard is off.
+            self.terminal_outcome(&app, &cmd, "allowed");
         }
 
         // The whole action, not its short description: two different
@@ -1731,6 +1923,19 @@ impl Agent {
                 self.repeats.forget(key);
             }
         }
+        // The agent's own note of a terminal it opened, for desktops the
+        // compositor can't be asked (see `track_terminal`).
+        let before = std::mem::take(&mut self.opened_terminal);
+        let opened = track_terminal(before.clone(), &planned.action, result.is_ok());
+        if opened.is_some() && opened != before {
+            // The agent just opened this terminal: its line is known empty
+            // and belongs to it, so `terminal_verdict` does not reset it
+            // again. A different terminal focused meanwhile resets the
+            // line there, as always: the known-empty line is this one's.
+            self.term_line = guard::TermLine::known_empty();
+            self.term_app = opened.clone();
+        }
+        self.opened_terminal = opened;
         if planned.action.is_input() {
             self.last_input_at = Some(Instant::now());
         }
@@ -2140,6 +2345,7 @@ impl Agent {
                 self.log("remember", note);
                 ok(&said)
             }
+            Action::ListWindows => ok(&crate::windows::report()),
             Action::AskUser { question } => {
                 self.reply(question);
                 Ok(("asked; waiting for the user's answer".into(), After::WaitUser))
@@ -2441,6 +2647,70 @@ impl Agent {
     }
 }
 
+/// What `behavior.terminal_guard` says about running `cmd` in `app`, and the
+/// app and command for `commands.jsonl`. A bare Enter (nothing on the line)
+/// runs nothing; the verdict stands. With the guard off the verdict stands
+/// too, whichever check it came from. What is shown names the app and the
+/// whole command (lines joined with " ⏎ "), cut off at 300 characters. A
+/// review or confirm from an earlier check keeps its verdict, with the
+/// command appended to its reason, so the user sees which command it is.
+fn judge_command(
+    guard: crate::config::TerminalGuard,
+    app: &str,
+    cmd: String,
+    verdict: Verdict,
+) -> (Verdict, Option<(String, String)>) {
+    use crate::config::TerminalGuard;
+    if cmd.trim().is_empty() || matches!(verdict, Verdict::Block(_)) {
+        return (verdict, None);
+    }
+    let shown = crate::tools::ellipsize(&cmd, 300);
+    let verdict = match (guard, verdict) {
+        (TerminalGuard::Off, v) => v,
+        (_, Verdict::Review(reason)) => Verdict::Review(format!("{reason} — run in {app}: {shown}")),
+        (_, Verdict::Confirm(reason)) => Verdict::Confirm(format!("{reason} — run in {app}: {shown}")),
+        (TerminalGuard::Confirm, _) => Verdict::Confirm(format!("Run in {app}: {shown}")),
+        (TerminalGuard::Review, _) => Verdict::Review(format!("Run in {app}: {shown}")),
+    };
+    (verdict, Some((app.to_string(), cmd)))
+}
+
+/// The agent's own note of the terminal it opened, for desktops the
+/// compositor can't be asked (`apps::focused_class` is None there): what
+/// the terminal guard falls back to. Set when an OpenApp of a terminal ran
+/// OK, or after a key that commonly opens one — Ctrl+Alt+T, Super+Return,
+/// Super+Enter. (`normalise_combo` sorts modifiers and folds super/meta
+/// into cmd, so those normalise to "alt+ctrl+t", "cmd+return" and
+/// "cmd+enter".) A failed open or key changes nothing. Cleared when the
+/// agent opens, quits or emails something else; kept across everything
+/// else, since the agent clicks into its terminal to focus it. `ok`:
+/// whether the action ran.
+fn track_terminal(current: Option<String>, action: &Action, ok: bool) -> Option<String> {
+    match action {
+        Action::OpenApp { name } => {
+            if guard::is_terminal(name) || name.eq_ignore_ascii_case("terminal") || name.eq_ignore_ascii_case("console") {
+                if ok {
+                    Some(name.clone())
+                } else {
+                    current
+                }
+            } else {
+                None
+            }
+        }
+        Action::Key { combo } => {
+            let n = guard::normalise_combo(combo);
+            if ok && matches!(n.as_str(), "alt+ctrl+t" | "cmd+return" | "cmd+enter") {
+                Some("terminal".to_string())
+            } else {
+                current
+            }
+        }
+        Action::OpenUrl { .. } | Action::QuitApp { .. } | Action::ComposeEmail { .. } => None,
+        _ => current,
+    }
+}
+
 /// Added to the instructions in guide mode.
 const GUIDE_PROMPT: &str = "\n\nGUIDE MODE is on: the user does every step themselves. Plan the \
 next step and call the tool for it as usual (click with x, y and target, type_text, key…): it \
@@ -2521,7 +2791,12 @@ fn open_app(name: &str) -> Result<()> {
     Ok(())
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(target_os = "linux")]
+fn open_app(name: &str) -> Result<()> {
+    linux_apps::open_app(name)
+}
+
+#[cfg(all(unix, not(target_os = "linux"), not(target_os = "macos")))]
 fn open_app(name: &str) -> Result<()> {
     let bin = name.to_lowercase().replace(' ', "-");
     std::process::Command::new("gtk-launch")
@@ -2572,7 +2847,11 @@ fn open_url_in(url: &str, browser: &str) -> Result<()> {
         }
         Ok(())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "linux")]
+    {
+        linux_apps::open_url_in(url, browser)
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     {
         let _ = browser;
         open_target(url)
@@ -2927,6 +3206,8 @@ mod guide_tests {
         assert!(!guided(&Action::Say { text: "hi".into() }));
         assert!(!guided(&Action::Done { summary: "ok".into() }));
         assert!(!guided(&Action::Wait { seconds: 1.0 }));
+        // Read-only: the answer is returned, not shown as a step.
+        assert!(!guided(&Action::ListWindows));
         let line = guide_line(&click, Some("link “View job”"));
         assert!(line.starts_with("shown, not done") && line.contains("click “View job”") && line.contains("circled"), "{line}");
         let dbl = Action::Click { at: None, button: "left".into(), clicks: 2, target: Some("Report.pdf".into()) };
@@ -2935,9 +3216,84 @@ mod guide_tests {
 
         let mut cfg = Config::default();
         let plain = instructions(&cfg, (1470, 956), (1280, 832), CoordinateSpace::Normalized1000, false, true);
+        // The list_windows hint follows availability, not just the OS.
+        assert_eq!(plain.contains("call list_windows"), crate::windows::available());
         assert!(!plain.contains("GUIDE MODE"));
         cfg.behavior.guide_mode = true;
         let guide = instructions(&cfg, (1470, 956), (1280, 832), CoordinateSpace::Normalized1000, false, true);
         assert!(guide.contains("GUIDE MODE is on"));
+    }
+}
+
+#[cfg(test)]
+mod track_tests {
+    use super::{judge_command, track_terminal};
+    use crate::config::TerminalGuard;
+    use crate::guard::Verdict;
+    use crate::tools::Action;
+
+    #[test]
+    fn the_guard_off_leaves_every_verdict_alone() {
+        let judge = |g, v| judge_command(g, "terminal", "sudo ls".into(), v);
+        let seen = Some(("terminal".to_string(), "sudo ls".to_string()));
+        // Off: other checks' verdicts come back word for word. The command
+        // is still returned, for `log_commands`.
+        for v in [Verdict::Allow, Verdict::Review("Admin".into()), Verdict::Confirm("Admin".into())] {
+            assert_eq!(judge(TerminalGuard::Off, v.clone()), (v, seen.clone()));
+        }
+        // On: they keep their kind and name the command.
+        for g in [TerminalGuard::Review, TerminalGuard::Confirm] {
+            assert_eq!(
+                judge(g, Verdict::Review("Admin".into())),
+                (Verdict::Review("Admin — run in terminal: sudo ls".into()), seen.clone())
+            );
+            assert_eq!(
+                judge(g, Verdict::Confirm("Admin".into())),
+                (Verdict::Confirm("Admin — run in terminal: sudo ls".into()), seen.clone())
+            );
+        }
+        assert_eq!(judge(TerminalGuard::Review, Verdict::Allow).0, Verdict::Review("Run in terminal: sudo ls".into()));
+        assert_eq!(judge(TerminalGuard::Confirm, Verdict::Allow).0, Verdict::Confirm("Run in terminal: sudo ls".into()));
+        // Blocked, or nothing on the line: nothing to guard or log.
+        assert_eq!(judge(TerminalGuard::Confirm, Verdict::Block("no".into())), (Verdict::Block("no".into()), None));
+        assert_eq!(judge_command(TerminalGuard::Confirm, "terminal", " ".into(), Verdict::Allow), (Verdict::Allow, None));
+    }
+
+    #[test]
+    fn the_terminal_the_agent_opened_is_tracked() {
+        let open = |name: &str| Action::OpenApp { name: name.into() };
+        // Opening a terminal sets the note; a failed open changes nothing.
+        assert_eq!(track_terminal(None, &open("kitty"), true).as_deref(), Some("kitty"));
+        assert_eq!(track_terminal(Some("foot".into()), &open("gnome-terminal-server"), true).as_deref(), Some("gnome-terminal-server"));
+        assert_eq!(track_terminal(Some("foot".into()), &open("Alacritty"), false).as_deref(), Some("foot"));
+        // "terminal" and "console" count even where the class differs.
+        assert_eq!(track_terminal(None, &open("terminal"), true).as_deref(), Some("terminal"));
+        assert_eq!(track_terminal(None, &open("Console"), true).as_deref(), Some("Console"));
+        // Opening anything else clears it, failed or not.
+        assert_eq!(track_terminal(Some("kitty".into()), &open("Firefox"), true), None);
+        assert_eq!(track_terminal(Some("kitty".into()), &open("Files"), false), None);
+        // So do these.
+        let url = Action::OpenUrl { url: "https://example.com".into(), app: None };
+        assert_eq!(track_terminal(Some("kitty".into()), &url, true), None);
+        let quit = Action::QuitApp { name: "kitty".into() };
+        assert_eq!(track_terminal(Some("kitty".into()), &quit, true), None);
+        let mail = Action::ComposeEmail { to: "a@b.c".into(), subject: "x".into(), body: "y".into(), client: None };
+        assert_eq!(track_terminal(Some("kitty".into()), &mail, true), None);
+        // A terminal-opening key sets it; a failed one changes nothing.
+        // (normalise_combo sorts modifiers and folds super into cmd.)
+        let key = |c: &str| Action::Key { combo: c.into() };
+        assert_eq!(track_terminal(None, &key("ctrl+alt+t"), true).as_deref(), Some("terminal"));
+        assert_eq!(track_terminal(None, &key("Super+Return"), true).as_deref(), Some("terminal"));
+        assert_eq!(track_terminal(None, &key("super+enter"), true).as_deref(), Some("terminal"));
+        assert_eq!(track_terminal(None, &key("ctrl+alt+t"), false).as_deref(), None);
+        // A known name gives way to the key's generic one.
+        assert_eq!(track_terminal(Some("kitty".into()), &key("ctrl+alt+t"), true).as_deref(), Some("terminal"));
+        // Other keys, clicks and typing keep it: the agent clicks into its
+        // terminal to focus it.
+        assert_eq!(track_terminal(Some("kitty".into()), &key("ctrl+c"), true).as_deref(), Some("kitty"));
+        let click = Action::Click { at: None, button: "left".into(), clicks: 1, target: None };
+        assert_eq!(track_terminal(Some("kitty".into()), &click, true).as_deref(), Some("kitty"));
+        let typed = Action::Type { text: "ls\n".into() };
+        assert_eq!(track_terminal(Some("kitty".into()), &typed, true).as_deref(), Some("kitty"));
     }
 }

@@ -21,14 +21,16 @@ use tungstenite::client::IntoClientRequest;
 use tungstenite::handshake::client::Request;
 use tungstenite::http::HeaderValue;
 
-pub const DEFAULT_MODEL: &str = "gpt-realtime";
+pub const DEFAULT_MODEL: &str = "gpt-realtime-2.1";
 pub const DEFAULT_VOICE: &str = "marin";
 const URL: &str = "wss://api.openai.com/v1/realtime";
 pub const RATE: u32 = 24_000;
 /// Screen frames kept in the conversation; older ones are deleted so the
 /// context does not fill up with stale screenshots.
 const KEEP_FRAMES: usize = 3;
-const TRANSCRIBE_MODEL: &str = "gpt-4o-mini-transcribe";
+/// Transcribes each turn once server VAD commits it. Not
+/// `gpt-live-transcribe`, which does not work with server VAD.
+const TRANSCRIBE_MODEL: &str = "gpt-transcribe";
 
 /// The assistant audio item being played, for truncation on barge-in.
 struct Speaking {
@@ -420,7 +422,7 @@ mod tests {
     #[test]
     fn request_has_bearer_and_model() {
         let r = openai(&[]).request().unwrap();
-        assert_eq!(r.uri().query(), Some("model=gpt-realtime"));
+        assert_eq!(r.uri().query(), Some("model=gpt-realtime-2.1"));
         assert_eq!(r.headers()["Authorization"], "Bearer sk-test");
         assert!(r.headers().get("OpenAI-Beta").is_none());
     }

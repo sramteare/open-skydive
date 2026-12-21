@@ -54,6 +54,8 @@ pub enum Action {
     Remember { note: String },
     /// Hand a fast perception→action loop to local code (see `reflex`).
     Reflex(ReflexSpec),
+    /// Read-only list of monitors, workspaces and windows (see `windows`).
+    ListWindows,
 }
 
 /// An action plus the model's own judgement of whether it needs review.
@@ -109,6 +111,7 @@ impl Action {
             Action::AskUser { .. } => "Asking you".into(),
             Action::Remember { .. } => "Remembering".into(),
             Action::Reflex(spec) => spec.describe(),
+            Action::ListWindows => "Listing windows".into(),
         }
     }
 
@@ -284,6 +287,11 @@ pub fn specs() -> Vec<ToolSpec> {
             parameters: json!({"type": "object", "properties": {"question": {"type": "string"}}, "required": ["question"]}),
         },
         ToolSpec {
+            name: "list_windows",
+            description: "Read-only: list monitors, workspaces (special ones included) and windows with their class, title, workspace, floating, pinned and full-screen state. Use it instead of a terminal to find where a window is or why one stays on top.",
+            parameters: json!({"type": "object", "properties": {}}),
+        },
+        ToolSpec {
             name: "remember",
             description: "Save something the user asks you to remember or note down (how they want a thing done, a preference, a fact about them) so it is in your instructions in every later session. Write it as an instruction to yourself, with the app or site it is about, e.g. \"On LinkedIn, move the mouse onto 'more' first, then click it.\" Only when the user asks; never say you noted something without calling this.",
             parameters: json!({"type": "object", "properties": {"note": {"type": "string"}}, "required": ["note"]}),
@@ -308,6 +316,19 @@ pub fn specs() -> Vec<ToolSpec> {
             parameters: json!({"type": "object", "properties": {"summary": {"type": "string"}}, "required": ["summary"]}),
         },
     ]
+}
+
+/// The specs offered to the model: `list_windows` only where it can work.
+pub fn offered_specs() -> Vec<ToolSpec> {
+    filter_specs(specs(), crate::windows::available())
+}
+
+/// Drop `list_windows` when `list_windows_available` is false.
+fn filter_specs(specs: Vec<ToolSpec>, list_windows_available: bool) -> Vec<ToolSpec> {
+    if list_windows_available {
+        return specs;
+    }
+    specs.into_iter().filter(|s| s.name != "list_windows").collect()
 }
 
 fn num(v: &Value, k: &str) -> Option<f64> {
@@ -543,6 +564,7 @@ pub fn parse(call: &ToolCall) -> Result<Planned> {
         "ask_user" | "ask" => Action::AskUser {
             question: string(&a, "question").or_else(|| string(&a, "text")).ok_or_else(|| anyhow!("missing 'question'"))?,
         },
+        "list_windows" | "windows" | "window_list" => Action::ListWindows,
         "remember" | "note" | "save_note" | "memorize" => Action::Remember {
             note: string(&a, "note").or_else(|| string(&a, "text")).ok_or_else(|| anyhow!("missing 'note'"))?,
         },
@@ -709,6 +731,26 @@ mod tests {
         assert!(parse(&call("reflex", json!({"target": "blue"}))).is_err());
         assert!(parse(&call("reflex", json!({"target": "#fff", "action": "drag"}))).is_err());
         assert!(parse(&call("reflex", json!({"target": "#fff", "region": [0, 0, 0, 10]}))).is_err());
+    }
+
+    #[test]
+    fn list_windows_is_read_only() {
+        for name in ["list_windows", "windows", "window_list"] {
+            let p = parse(&call(name, json!({}))).unwrap();
+            assert!(matches!(p.action, Action::ListWindows), "{name}");
+            assert!(!p.action.is_input(), "{name}");
+            assert_eq!(p.action.describe(), "Listing windows");
+        }
+        assert!(specs().iter().any(|s| s.name == "list_windows"));
+    }
+
+    #[test]
+    fn offered_specs_hide_list_windows_when_unavailable() {
+        assert!(filter_specs(specs(), true).iter().any(|s| s.name == "list_windows"));
+        assert!(!filter_specs(specs(), false).iter().any(|s| s.name == "list_windows"));
+        // The unfiltered list keeps it, so every_spec_has_object_schema covers it.
+        assert!(specs().iter().any(|s| s.name == "list_windows"));
+        assert_eq!(offered_specs().iter().any(|s| s.name == "list_windows"), crate::windows::available());
     }
 
     #[test]

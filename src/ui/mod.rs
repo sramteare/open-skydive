@@ -5,6 +5,8 @@
 //! status pill (see `orb.rs`) and opens into the bar for typing.
 
 pub mod chat;
+#[cfg(target_os = "linux")]
+pub(crate) mod hypr_place;
 pub mod icons;
 #[cfg(target_os = "macos")]
 mod macos;
@@ -35,6 +37,9 @@ const BAR_W: f32 = 500.0;
 /// Window title of the bar (borderless, so never shown); the macOS tweaks
 /// find the window by it.
 const BAR_TITLE: &str = "Open Skydive Bar";
+/// Window title of the full-screen overlay; screen capture skips it (see
+/// `crate::capture::linux`), the macOS tweaks find it by it.
+pub(crate) const OVERLAY_TITLE: &str = "Open Skydive Overlay";
 const BAR_H: f32 = 44.0;
 /// Transparent room around the content for the drop shadow.
 const MARGIN: f32 = 22.0;
@@ -89,6 +94,14 @@ pub fn run(
 }
 
 pub fn primary_screen_size() -> Vec2 {
+    // xcap's monitor size is wrong on Hyprland; use the monitor input and
+    // capture aim at, in logical points.
+    #[cfg(target_os = "linux")]
+    if std::env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_some_and(|v| !v.is_empty())
+        && let Some((w, h)) = crate::control::linux::target_size()
+    {
+        return vec2(w as f32, h as f32);
+    }
     if let Ok(ms) = xcap::Monitor::all() {
         let m = ms
             .iter()
@@ -286,6 +299,18 @@ impl App {
     }
 
     fn send(&self, cmd: AgentCmd) {
+        #[cfg(target_os = "linux")]
+        if matches!(cmd, AgentCmd::ApproveReview | AgentCmd::CancelReview) {
+            // The bar took keyboard focus when the user clicked it (Hyprland
+            // focuses the window under the mouse); hand it back first and send
+            // the command only once focus is back, so the agent's first keys
+            // reach the app it is working in instead of our bar.
+            let agent = self.agent.clone();
+            hypr_place::give_focus_back(move || {
+                let _ = agent.send(cmd);
+            });
+            return;
+        }
         let _ = self.agent.send(cmd);
     }
 
@@ -341,6 +366,10 @@ impl eframe::App for App {
             && m.x > 100.0 {
                 self.screen = m;
             }
+
+        if let Some(why) = crate::speech::take_notice() {
+            self.shared.push_feed(FeedKind::Error, why);
+        }
 
         let compact = self.is_compact();
         if !compact {
@@ -457,7 +486,7 @@ impl eframe::App for App {
         self.frames += 1;
         #[cfg(target_os = "macos")]
         if self.frames % 30 == 2 {
-            macos::pin_windows(BAR_TITLE, "Open Skydive Overlay");
+            macos::pin_windows(BAR_TITLE, OVERLAY_TITLE);
         }
         if let Some(dir) = self.snapshot.clone() {
             let shots = self.snapshot_frames.clone().unwrap_or_else(|| vec![150]);
@@ -568,6 +597,20 @@ impl App {
             return;
         }
         ctx.send_viewport_cmd(ViewportCommand::OuterPosition(want.min));
+        #[cfg(target_os = "linux")]
+        {
+            // Wayland ignores OuterPosition; Hyprland moves the window by IPC instead.
+            if self.placed.is_none_or(|p| (p.rect.min - want.min).length() > 0.5) {
+                hypr_place::move_bar(want.min.x, want.min.y);
+            }
+        }
+        if cfg!(target_os = "linux") {
+            // winit on Wayland pins a non-resizable window's min and max size to
+            // its first size and the compositor holds the window to them, so move
+            // both with every resize (keeping min = max also keeps the window floating on Hyprland).
+            ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(want.size()));
+            ctx.send_viewport_cmd(ViewportCommand::MaxInnerSize(want.size()));
+        }
         ctx.send_viewport_cmd(ViewportCommand::InnerSize(want.size()));
         self.placed = Some(Placed { rect: want, margin, at: Instant::now() });
         ctx.request_repaint();
@@ -576,7 +619,7 @@ impl App {
     fn show_overlay(&mut self, ctx: &egui::Context) {
         let screen = self.screen;
         let builder = ViewportBuilder::default()
-            .with_title("Open Skydive Overlay")
+            .with_title(OVERLAY_TITLE)
             .with_position(pos2(0.0, 0.0))
             .with_inner_size(screen)
             .with_decorations(false)
@@ -998,16 +1041,14 @@ impl App {
             .inner_margin(Margin::symmetric(12, 10))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
+                ui.label(RichText::new("Review before Open Skydive continues").strong().size(13.5));
+                ui.add(egui::Label::new(RichText::new(&r.reason).size(13.0).color(pal.text)).wrap());
                 ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.label(RichText::new("Review before Open Skydive continues").strong().size(13.5));
-                        ui.label(RichText::new(&r.reason).size(13.0).color(pal.text));
-                        ui.label(
-                            RichText::new(format!("{} · Esc Esc to stop", r.hint()))
-                                .size(12.0)
-                                .color(pal.muted),
-                        );
-                    });
+                    ui.label(
+                        RichText::new(format!("{} · Esc Esc to stop", r.hint()))
+                            .size(12.0)
+                            .color(pal.muted),
+                    );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         if pill(ui, pal, r.go(), true).clicked() {
                             self.send(AgentCmd::ApproveReview);

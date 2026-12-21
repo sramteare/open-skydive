@@ -9,7 +9,8 @@
 - A local reflex engine clicks coloured targets in about 42 ms with no model in the loop.
 - 12 bundled skills, custom SKILL.md skills and MCP servers.
 - Sending messages, permanent deletes and purchases pause for review; destructive commands are blocked.
-- macOS 12.3 or later. Licensed MIT or Apache-2.0.
+- macOS 12.3 or later. Linux is experimental: Wayland input, screen capture and takeover on Hyprland.
+- Licensed MIT or Apache-2.0.
 
 ## Links
 
@@ -20,3 +21,4 @@
 - [Benchmarks: click accuracy, the decision model, talking, reflex speed, live latency, and how to reproduce them](https://github.com/Rikinshah787/open-skydive/blob/main/docs/benchmarks.md)
 - [Live calls: checked clicks, the per-screen aim check, the decision model (Jev), the advisor model, lessons](https://github.com/Rikinshah787/open-skydive/blob/main/docs/live-calls.md)
 - [Your Mac on your phone: setup with Tailscale, the call, control, the Mac's sound, the lid closed](https://github.com/Rikinshah787/open-skydive/blob/main/docs/phone.md)
+- [Linux (experimental): Hyprland setup, device access, the overlay window rule, what is missing](https://github.com/Rikinshah787/open-skydive/blob/main/docs/linux.md)

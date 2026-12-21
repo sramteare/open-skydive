@@ -22,7 +22,8 @@ pub struct Settings {
 
 #[derive(Clone, Debug)]
 pub struct ApiTts {
-    pub base_url: String,
+    /// `None` when no speech server is set: the system voice speaks.
+    pub base_url: Option<String>,
     pub model: String,
     pub key: Option<String>,
 }
@@ -31,7 +32,7 @@ impl Settings {
     pub fn from(v: &VoiceConfig) -> Self {
         let voice = v.tts_voice.clone().filter(|s| !s.trim().is_empty());
         let api = (v.tts_engine == SpeechEngine::Api).then(|| ApiTts {
-            base_url: v.tts_base_url.clone().unwrap_or_else(|| v.base_url.clone()),
+            base_url: v.tts_url(),
             model: v.tts_model.clone(),
             key: v.tts_api_key(),
         });
@@ -44,7 +45,8 @@ type Pending = Arc<(Mutex<Option<Result<PathBuf, String>>>, Condvar)>;
 
 enum Item {
     Text(String, Option<String>),
-    Audio(Pending),
+    /// Server audio, and its text for the system voice if the server fails.
+    Audio(Pending, String),
 }
 
 struct State {
@@ -69,6 +71,24 @@ static STATE: Mutex<State> = Mutex::new(State {
     worker: false,
     epoch: 0,
 });
+
+/// Why the speech server failed, for the UI to show (see `take_notice`).
+static NOTICE: Mutex<Option<String>> = Mutex::new(None);
+/// The failure was already reported; cleared when the server speaks again.
+static REPORTED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// A speech server failure to tell the user about: once per outage, not
+/// once per sentence.
+pub fn take_notice() -> Option<String> {
+    NOTICE.lock().take()
+}
+
+fn report_failure(e: &str) {
+    log::warn!("text-to-speech: {e}");
+    if !REPORTED.swap(true, std::sync::atomic::Ordering::SeqCst) {
+        *NOTICE.lock() = Some(format!("The speech server failed, so the system voice is reading replies: {e}"));
+    }
+}
 
 /// How long after speech ends a heard phrase may still be its echo (the
 /// segmenter needs a pause before it emits a phrase).
@@ -99,7 +119,7 @@ pub fn queue(text: &str, settings: &Settings) {
                 *s2.0.lock() = Some(r);
                 s2.1.notify_all();
             });
-            Item::Audio(slot)
+            Item::Audio(slot, text.to_string())
         }
         None => Item::Text(text.to_string(), settings.voice.clone().or_else(best_voice)),
     };
@@ -214,7 +234,7 @@ fn worker() {
         if let Some((item, epoch)) = next {
             let started = match item {
                 Item::Text(text, voice) => spawn(&text, voice.as_deref()).map(|c| (c, None)),
-                Item::Audio(slot) => {
+                Item::Audio(slot, text) => {
                     let mut ready = slot.0.lock();
                     while ready.is_none() {
                         slot.1.wait_for(&mut ready, Duration::from_millis(200));
@@ -224,13 +244,20 @@ fn worker() {
                     }
                     match ready.take() {
                         Some(Ok(file)) if STATE.lock().epoch == epoch => {
+                            REPORTED.store(false, std::sync::atomic::Ordering::SeqCst);
                             play(&file).map(|c| (c, Some(file)))
                         }
                         Some(Ok(file)) => {
                             let _ = std::fs::remove_file(file);
                             Err(std::io::Error::other("stopped"))
                         }
-                        Some(Err(e)) => Err(std::io::Error::other(e)),
+                        Some(Err(_)) if STATE.lock().epoch != epoch => Err(std::io::Error::other("stopped")),
+                        // The configured voice is the server's, so the system
+                        // engine picks its own.
+                        Some(Err(e)) => {
+                            report_failure(&e);
+                            spawn(&text, best_voice().as_deref()).map(|c| (c, None))
+                        }
                         None => Err(std::io::Error::other("stopped")),
                     }
                 }
@@ -283,7 +310,10 @@ fn synthesize(api: &ApiTts, voice: Option<&str>, text: &str) -> anyhow::Result<P
             .unwrap_or_default()
     });
     let format = if cfg!(target_os = "macos") { "mp3" } else { "wav" };
-    let url = format!("{}/audio/speech", api.base_url.trim_end_matches('/'));
+    let Some(base) = &api.base_url else {
+        anyhow::bail!("no speech server is set. Add its URL in Settings, Voice");
+    };
+    let url = format!("{}/audio/speech", base.trim_end_matches('/'));
     let body = serde_json::json!({
         "model": api.model,
         "input": text,
@@ -640,6 +670,55 @@ fn spawn(_text: &str, _voice: Option<&str>) -> std::io::Result<Child> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A server that answers one request with `status` and `body`.
+    fn one_reply(status: &str, body: &str) -> String {
+        use std::io::{Read, Write};
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/v1", l.local_addr().unwrap());
+        let reply = format!("HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+        std::thread::spawn(move || {
+            let (mut s, _) = l.accept().unwrap();
+            let _ = s.read(&mut [0u8; 8192]);
+            let _ = s.write_all(reply.as_bytes());
+        });
+        url
+    }
+
+    #[test]
+    fn a_retired_model_is_an_error_with_the_servers_reason() {
+        let mut api = ApiTts { base_url: None, model: "gpt-4o-mini-tts".into(), key: None };
+        let e = synthesize(&api, None, "Hi").unwrap_err().to_string();
+        assert!(e.contains("no speech server is set"), "{e}");
+        api.base_url = Some(one_reply("404 Not Found", "model_not_found"));
+        let e = synthesize(&api, None, "Hi").unwrap_err().to_string();
+        assert!(e.contains("404") && e.contains("model_not_found"), "{e}");
+        api.base_url = Some(one_reply("200 OK", "sound"));
+        let f = synthesize(&api, None, "Hi").unwrap();
+        assert_eq!(std::fs::read(&f).unwrap(), b"sound");
+        let _ = std::fs::remove_file(f);
+    }
+
+    #[test]
+    #[ignore = "speaks out loud"]
+    fn a_failed_server_falls_back_to_the_system_voice() {
+        let bad = |s: &str| Settings {
+            api: Some(ApiTts { base_url: Some(one_reply(s, "model_not_found")), model: "gpt-4o-mini-tts".into(), key: None }),
+            voice: Some("alloy".into()),
+        };
+        queue("One.", &bad("404 Not Found"));
+        queue("Two.", &bad("404 Not Found"));
+        let end = Instant::now() + Duration::from_secs(20);
+        let mut spoke = false;
+        while Instant::now() < end && is_speaking() {
+            spoke |= STATE.lock().child.is_some();
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(spoke, "the system voice was started");
+        let why = take_notice().expect("the user is told");
+        assert!(why.contains("404"), "{why}");
+        assert_eq!(take_notice(), None, "once per outage");
+    }
 
     #[test]
     fn own_voice_misheard_is_still_echo() {

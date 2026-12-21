@@ -3,14 +3,14 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Open Skydive: open-source computer-use agent for macOS, an OpenAI Skydive alternative</title>
+    <title>Open Skydive: open-source computer-use agent for macOS and Linux, an OpenAI Skydive alternative</title>
     <meta
       name="description"
-      content="Open Skydive is a free, open-source, real-time computer-use agent for macOS, written in Rust. Talk or type: it sees your screen, clicks, types and talks back. Control your Mac from your phone over Tailscale: live screen, voice call, chat and tap to click, even with the lid closed. Works with local models (Ollama) or OpenAI, Anthropic, Gemini Live and more."
+      content="Open Skydive is a free, open-source, real-time computer-use agent for macOS, with experimental Linux (Wayland, Hyprland) support, written in Rust. Talk or type: it sees your screen, clicks, types and talks back. Control your Mac from your phone over Tailscale: live screen, voice call, chat and tap to click, even with the lid closed. Works with local models (Ollama) or OpenAI, Anthropic, Gemini Live and more."
     />
     <meta
       name="keywords"
-      content="open source Skydive alternative, computer use agent, AI desktop agent, AI agent for Mac, macOS AI assistant, voice control Mac, control Mac from phone, control Mac from iPhone, remote control Mac, Mac remote desktop from phone, see Mac screen on phone, AI voice call agent, talk to your computer, Tailscale, lid closed, clamshell mode, virtual display, Mac sound to phone, Telegram bot, decision model, Jev, TypeSafe, checked clicks, Accessibility API, screen agent, Gemini Live, OpenAI Realtime, Ollama, local LLM, MCP client, MCP server, Rust"
+      content="open source Skydive alternative, computer use agent, AI desktop agent, AI agent for Mac, macOS AI assistant, voice control Mac, control Mac from phone, control Mac from iPhone, remote control Mac, Mac remote desktop from phone, see Mac screen on phone, AI voice call agent, talk to your computer, Tailscale, lid closed, clamshell mode, virtual display, Mac sound to phone, Telegram bot, decision model, Jev, TypeSafe, checked clicks, Accessibility API, screen agent, Gemini Live, OpenAI Realtime, Ollama, local LLM, MCP client, MCP server, Rust, Linux computer use agent, Wayland, Hyprland, AI agent for Linux, GitHub"
     />
     <link rel="canonical" href="https://rikinshah787.github.io/open-skydive/" />
     <meta property="og:type" content="website" />
@@ -41,11 +41,12 @@
         "url": "https://rikinshah787.github.io/open-skydive/",
         "image": "https://rikinshah787.github.io/open-skydive/hero.png",
         "applicationCategory": "UtilitiesApplication",
-        "operatingSystem": "macOS 12.3 or later",
+        "operatingSystem": "macOS 12.3 or later; Linux (experimental, Wayland on Hyprland)",
         "license": "https://github.com/Rikinshah787/open-skydive#license",
         "isAccessibleForFree": true,
         "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
         "softwareHelp": "https://github.com/Rikinshah787/open-skydive#readme",
+        "downloadUrl": "https://github.com/Rikinshah787/open-skydive",
         "featureList": [
           "Computer-use agent: sees the screen, clicks, types and talks back",
           "Any model: Ollama, LM Studio, vLLM, OpenAI, Anthropic, OpenRouter",
@@ -57,9 +58,10 @@
           "Every click checked with macOS Accessibility",
           "Optional decision model (TypeSafe Jev) settles unsure clicks in about 0.1 s",
           "42 ms local reflex engine",
-          "Skills and MCP tools; MCP server for other agents"
+          "Skills and MCP tools; MCP server for other agents",
+          "Experimental Linux support: Wayland input, capture and takeover on Hyprland"
         ],
-        "keywords": "computer use agent, AI agent for Mac, control Mac from phone, remote control Mac, voice call AI agent, Tailscale, lid closed, decision model, Jev, MCP, Rust",
+        "keywords": "computer use agent, AI agent for Mac, AI agent for Linux, control Mac from phone, remote control Mac, voice call AI agent, Tailscale, lid closed, decision model, Jev, MCP, Rust",
         "sameAs": ["https://github.com/Rikinshah787/open-skydive"]
       }
     </script>
@@ -111,7 +113,7 @@
           {
             "@type": "Question",
             "name": "Does it work on Windows or Linux?",
-            "acceptedAnswer": { "@type": "Answer", "text": "Not yet. It is built and tested on macOS 12.3 or later. Contributions for Linux and Windows are welcome." }
+            "acceptedAnswer": { "@type": "Answer", "text": "Linux is experimental: on Hyprland (Wayland) the agent can click, type, capture the screen and notice when you take over. Setup needs the input group, grim and a window rule; see docs/linux.md. Checked clicks, private mode and other desktops are not there yet. Windows is not supported yet. Contributions are welcome." }
           }
         ]
       }
@@ -130,7 +132,7 @@
       </nav>
       <div class="hero">
         <img class="chute" src="chute.svg" alt="" />
-        <p class="eyebrow">Open source &nbsp;/&nbsp; macOS &nbsp;/&nbsp; Rust</p>
+        <p class="eyebrow">Open source &nbsp;/&nbsp; macOS &nbsp;/&nbsp; Linux (beta) &nbsp;/&nbsp; Rust</p>
         <h1>Tell your computer what to do. <br />Watch it happen.</h1>
         <p class="lede">
           An open-source alternative to OpenAI Skydive. Talk or type: it sees your screen, moves
@@ -141,7 +143,7 @@
           <a class="button" href="#quick-start">Get started free <span>→</span></a>
           <a href="#demo">Watch the demo · 33s ↓</a>
         </div>
-        <p class="platforms">macOS 12.3+ &nbsp;·&nbsp; No account &nbsp;·&nbsp; MIT or Apache-2.0</p>
+        <p class="platforms">macOS 12.3+ &nbsp;·&nbsp; <a href="https://github.com/Rikinshah787/open-skydive/blob/main/docs/linux.md">Linux (experimental)</a> &nbsp;·&nbsp; No account &nbsp;·&nbsp; MIT or Apache-2.0 &nbsp;·&nbsp; <a href="https://github.com/Rikinshah787/open-skydive">github.com/Rikinshah787/open-skydive</a></p>
         <div class="bar" aria-hidden="true">
           <img src="icon.svg" alt="" />
           <span class="typed">Send the photo to #design</span>
@@ -683,9 +685,12 @@ cargo test --release live_gemini -- --ignored --nocapture   # needs a Gemini key
         </p>
         <h3>Does it work on Windows or Linux?</h3>
         <p>
-          Not yet. It’s built and tested on macOS 12.3 or later.
-          <a href="https://github.com/Rikinshah787/open-skydive#contributing">Contributions</a>
-          for Linux and Windows are welcome.
+          Linux is experimental: on Hyprland (Wayland) it clicks, types, captures the screen and
+          notices when you take over. See the
+          <a href="https://github.com/Rikinshah787/open-skydive/blob/main/docs/linux.md">Linux guide</a>
+          for setup and what’s missing; contributed by
+          <a href="https://github.com/sramteare">Satish Ramteare</a>. Windows isn’t supported yet;
+          <a href="https://github.com/Rikinshah787/open-skydive#contributing">contributions</a> are welcome.
         </p>
       </section>
 
@@ -699,8 +704,9 @@ cargo test --release live_gemini -- --ignored --nocapture   # needs a Gemini key
         <p class="note">
           Found a bug or have an idea?
           <a href="https://github.com/Rikinshah787/open-skydive/issues">Open an issue</a>. Pull
-          requests are welcome, especially Linux and Windows support, new skills and benchmark
-          results from other machines.
+          requests are welcome, especially Windows support, more Linux desktops, new skills and
+          benchmark results from other machines.
+          <a href="https://github.com/Rikinshah787/open-skydive#contributors">See who has contributed</a>.
         </p>
       </section>
     </main>

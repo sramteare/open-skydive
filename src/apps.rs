@@ -81,6 +81,132 @@ pub fn front() -> Option<String> {
     None
 }
 
+/// The class (or name) of the focused window, when it can be told:
+/// Hyprland and Sway ask the compositor, macOS the system; None on
+/// desktops neither covers (GNOME, KDE, ...), where the terminal guard
+/// falls back to the terminals the agent opened itself. Only the terminal
+/// guard reads it: the other callers compare display names with
+/// `same_app`, and a Wayland class like "org.gnome.Nautilus" never
+/// matches the name "Files" the model says.
+pub fn focused_class() -> Option<String> {
+    #[cfg(target_os = "macos")]
+    let class = front();
+    #[cfg(target_os = "linux")]
+    let class = hyprland_front().or_else(sway_front);
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let class = None;
+    class
+}
+
+/// On Hyprland, the class of the focused window ("kitty", "firefox",
+/// "org.gnome.Ptyxis"), from `hyprctl activewindow -j`. None when the
+/// environment doesn't say Hyprland is running, when hyprctl is missing or
+/// hangs, or when the window has no class.
+#[cfg(target_os = "linux")]
+fn hyprland_front() -> Option<String> {
+    if !std::env::var("HYPRLAND_INSTANCE_SIGNATURE").is_ok_and(|s| !s.trim().is_empty()) {
+        return None;
+    }
+    let out = run_capped("hyprctl", &["activewindow", "-j"])?;
+    front_class(&String::from_utf8_lossy(&out))
+}
+
+/// On Sway, the app_id (else the window class) of the focused window,
+/// from `swaymsg -t get_tree`. None when the environment doesn't say Sway
+/// is running, when swaymsg is missing or hangs, or when no focused
+/// window can be found.
+#[cfg(target_os = "linux")]
+fn sway_front() -> Option<String> {
+    if !std::env::var("SWAYSOCK").is_ok_and(|s| !s.trim().is_empty()) {
+        return None;
+    }
+    let out = run_capped("swaymsg", &["-t", "get_tree"])?;
+    sway_focused(&String::from_utf8_lossy(&out))
+}
+
+/// Run `program` with `args`, returning its stdout; killed after a second
+/// if it hangs. None if it can't be started or exits nonzero.
+#[cfg(target_os = "linux")]
+fn run_capped(program: &str, args: &[&str]) -> Option<Vec<u8>> {
+    let mut child = std::process::Command::new(program)
+        .args(args)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .ok()?;
+    let until = Instant::now() + Duration::from_secs(1);
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) => {
+                if status.success() {
+                    break;
+                }
+                return None;
+            }
+            Ok(None) => {
+                if Instant::now() >= until {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(20));
+            }
+            Err(_) => return None,
+        }
+    }
+    let mut out = Vec::new();
+    if let Some(mut pipe) = child.stdout.take() {
+        let _ = std::io::Read::read_to_end(&mut pipe, &mut out);
+    }
+    Some(out)
+}
+
+/// The `class` of `hyprctl activewindow -j`'s JSON, if it has one.
+#[cfg(target_os = "linux")]
+fn front_class(json: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let class = v.get("class")?.as_str()?;
+    if class.trim().is_empty() {
+        None
+    } else {
+        Some(class.to_string())
+    }
+}
+
+/// The `app_id`, else `window_properties.class`, of the node marked
+/// `"focused": true` in `swaymsg -t get_tree`'s JSON, if there is one.
+#[cfg(target_os = "linux")]
+fn sway_focused(json: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(json).ok()?;
+    let node = find_focused(&v)?;
+    let id = node.get("app_id").and_then(|v| v.as_str()).filter(|s| !s.trim().is_empty());
+    let class = node
+        .get("window_properties")
+        .and_then(|wp| wp.get("class"))
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.trim().is_empty());
+    id.or(class).map(str::to_string)
+}
+
+/// The node marked `"focused": true`, walking `nodes` and `floating_nodes`
+/// down the tree.
+#[cfg(target_os = "linux")]
+fn find_focused(v: &serde_json::Value) -> Option<&serde_json::Value> {
+    let obj = v.as_object()?;
+    if obj.get("focused").and_then(|f| f.as_bool()) == Some(true) {
+        return Some(v);
+    }
+    for key in ["nodes", "floating_nodes"] {
+        let Some(children) = obj.get(key).and_then(|c| c.as_array()) else { continue };
+        for child in children {
+            if let Some(found) = find_focused(child) {
+                return Some(found);
+            }
+        }
+    }
+    None
+}
+
 /// Not apps anyone types into.
 #[cfg_attr(not(target_os = "macos"), allow(dead_code))]
 const NOT_TARGETS: &[&str] = &[
@@ -219,6 +345,50 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_focused_class_comes_from_hyprctl() {
+        assert_eq!(front_class(r#"{"class": "kitty", "title": "zsh"}"#).as_deref(), Some("kitty"));
+        assert_eq!(front_class(r#"{"class": "org.gnome.Ptyxis"}"#).as_deref(), Some("org.gnome.Ptyxis"));
+        assert_eq!(front_class(r#"{"class": ""}"#), None);
+        assert_eq!(front_class(r#"{"title": "zsh"}"#), None);
+        assert_eq!(front_class("not json"), None);
+        assert_eq!(front_class(""), None);
+    }
+
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_sway_focused_window_is_found_in_the_tree() {
+        // A tiled Wayland window: app_id, no window properties. An
+        // unfocused sibling before it is walked past.
+        let tiled = r#"{
+            "type": "root",
+            "nodes": [{
+                "type": "workspace", "focused": false,
+                "nodes": [
+                    {"type": "con", "focused": false, "app_id": "firefox", "window_properties": null},
+                    {"type": "con", "focused": true, "app_id": "kitty", "window_properties": null}
+                ],
+                "floating_nodes": []
+            }],
+            "floating_nodes": []
+        }"#;
+        assert_eq!(sway_focused(tiled).as_deref(), Some("kitty"));
+        // A floating X11 window: app_id null, the class in window_properties.
+        let floating = r#"{
+            "type": "root", "nodes": [],
+            "floating_nodes": [{
+                "type": "con", "focused": true, "app_id": null,
+                "window_properties": {"class": "Gnome-terminal", "title": "zsh"}
+            }]
+        }"#;
+        assert_eq!(sway_focused(floating).as_deref(), Some("Gnome-terminal"));
+        // Nothing focused, nothing readable, nothing at all.
+        assert_eq!(sway_focused(r#"{"nodes": [{"nodes": [{"focused": false, "app_id": "kitty"}]}]}"#), None);
+        assert_eq!(sway_focused(r#"{"nodes": [{"focused": true, "app_id": ""}]}"#), None);
+        assert_eq!(sway_focused("not json"), None);
+    }
 
     #[test]
     fn apps_are_picked_by_their_name_or_its_last_or_first_words() {

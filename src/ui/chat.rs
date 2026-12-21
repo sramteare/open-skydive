@@ -121,6 +121,18 @@ impl ChatWindow {
     }
 
     fn send(&self, cmd: AgentCmd) {
+        #[cfg(target_os = "linux")]
+        if matches!(cmd, AgentCmd::ApproveReview | AgentCmd::CancelReview) {
+            // The bar took keyboard focus when the user clicked it (Hyprland
+            // focuses the window under the mouse); hand it back first and send
+            // the command only once focus is back, so the agent's first keys
+            // reach the app it is working in instead of our bar.
+            let agent = self.agent.clone();
+            crate::ui::hypr_place::give_focus_back(move || {
+                let _ = agent.send(cmd);
+            });
+            return;
+        }
         let _ = self.agent.send(cmd);
     }
 

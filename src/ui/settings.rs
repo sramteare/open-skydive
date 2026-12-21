@@ -7,7 +7,7 @@ use super::theme::{body, Palette};
 use super::{host_of, open_path, pill, section, segmented};
 use crate::config::{
     parse_hex_color, to_hex_color, CoordinateSpace, Config, McpServerConfig, ModelConfig, MouseSpeed, Provider,
-    PhoneAccess, RealtimeProvider, SpeechEngine, SpeedTier, ToolProtocol,
+    PhoneAccess, RealtimeProvider, SpeechEngine, SpeedTier, TerminalGuard, ToolProtocol,
 };
 use crate::mcp::{self, ServerStatus};
 use crate::shared::Shared;
@@ -318,7 +318,7 @@ impl SettingsPage {
                     text(ui, &mut v.base_url, "https://api.openai.com/v1", f32::INFINITY);
                 });
                 row(ui, pal, "Model", |ui| {
-                    text(ui, &mut v.model, "whisper-1", 260.0);
+                    text(ui, &mut v.model, crate::config::OPENAI_TRANSCRIBE_MODEL, 260.0);
                 });
                 row(ui, pal, "Key variable", |ui| {
                     text(ui, &mut v.api_key_env, "OPENAI_API_KEY", 260.0);
@@ -351,13 +351,13 @@ impl SettingsPage {
                         &mut v.tts_engine,
                         &[
                             (SpeechEngine::System, "On this Mac", "System voices, on the device. No key."),
-                            (SpeechEngine::Api, "Server", "An OpenAI-compatible /audio/speech server (OpenAI, Kokoro-FastAPI, LocalAI)"),
+                            (SpeechEngine::Api, "Server", "An OpenAI-compatible /audio/speech server (Kokoro-FastAPI, LocalAI)"),
                         ],
                     );
                 });
                 let api = v.tts_engine == SpeechEngine::Api;
                 row(ui, pal, "Reply voice", |ui| {
-                    let hint = if api { "alloy, nova, af_heart…" } else { "Best installed (e.g. Zoe (Premium))" };
+                    let hint = if api { "af_heart, alloy…" } else { "Best installed (e.g. Zoe (Premium))" };
                     opt_text(ui, &mut v.tts_voice, hint, 260.0);
                     if ui.button("Test").clicked() {
                         crate::speech::speak(
@@ -368,10 +368,27 @@ impl SettingsPage {
                 });
                 if api {
                     row(ui, pal, "Server URL", |ui| {
-                        opt_text(ui, &mut v.tts_base_url, "Same as speech to text", f32::INFINITY);
+                        let hint = if crate::config::is_openai(&v.base_url) {
+                            "http://localhost:8880/v1"
+                        } else {
+                            "Same as speech to text"
+                        };
+                        opt_text(ui, &mut v.tts_base_url, hint, f32::INFINITY);
                     });
+                    if v.tts_url().is_some_and(|u| crate::config::is_openai(&u)) {
+                        row(ui, pal, "", |ui| {
+                            ui.label(
+                                RichText::new(
+                                    "OpenAI shuts down its speech models on January 6, 2027. Use another server, \
+                                     or the voices on this computer.",
+                                )
+                                .size(12.0)
+                                .color(pal.muted),
+                            );
+                        });
+                    }
                     row(ui, pal, "Model", |ui| {
-                        text(ui, &mut v.tts_model, "gpt-4o-mini-tts", 260.0);
+                        text(ui, &mut v.tts_model, crate::config::DEFAULT_TTS_MODEL, 260.0);
                     });
                     row(ui, pal, "Key file", |ui| {
                         opt_text(ui, &mut v.tts_api_key_file, "Same key as speech to text", f32::INFINITY);
@@ -577,6 +594,18 @@ impl SettingsPage {
                 ui.checkbox(&mut b.confirm_sends, "Wait for my OK before it sends, posts, pays or deletes").on_hover_text(
                     "Clicking Send, Post, Reply after typing, Buy or Delete, and pressing Return in a message box, \
                      wait until you approve (Approve, say \"go ahead\", or the phone). Off: a countdown instead.",
+                );
+            });
+            row(ui, pal, "Terminal commands", |ui| {
+                segmented(
+                    ui,
+                    pal,
+                    &mut b.terminal_guard,
+                    &[
+                        (TerminalGuard::Off, "Off", "Run commands without showing them first"),
+                        (TerminalGuard::Review, "Countdown", "Show each command with the review countdown"),
+                        (TerminalGuard::Confirm, "Wait for OK", "Show each command and wait for your OK"),
+                    ],
                 );
             });
             row(ui, pal, "Max steps per task", |ui| {

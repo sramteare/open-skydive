@@ -39,6 +39,7 @@ const BUNDLED: &[(&str, &str)] = &[
     ("spreadsheets", include_str!("../skills/spreadsheets/SKILL.md")),
     ("shopping-and-booking", include_str!("../skills/shopping-and-booking/SKILL.md")),
     ("macos", include_str!("../skills/macos/SKILL.md")),
+    ("linux", include_str!("../skills/linux/SKILL.md")),
     ("linkedin", include_str!("../skills/linkedin/SKILL.md")),
     ("blender", include_str!("../skills/blender/SKILL.md")),
 ];

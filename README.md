@@ -4,15 +4,17 @@
 
 <br>
 
-**An open-source skydive works from anywhere using tailscale and control, real-time computer-use agent for macOS, even when the lid is close! written in Rust.**<br>
+**An open-source, real-time computer-use agent for macOS (Linux experimental), written in Rust. Run it from anywhere over Tailscale, even with the lid closed.**<br>
 Talk or type. It sees your screen, clicks, types and talks back, and you can run it from your phone.
 
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue.svg)](#license)
 [![Rust 1.85+](https://img.shields.io/badge/rust-1.85%2B-orange.svg)](https://www.rust-lang.org)
 [![Platform: macOS](https://img.shields.io/badge/platform-macOS%2012.3%2B-lightgrey.svg)](#permissions)
+[![Linux: experimental](https://img.shields.io/badge/Linux-experimental%20(Hyprland)-yellow.svg)](docs/linux.md)
+[![Website](https://img.shields.io/badge/website-rikinshah787.github.io%2Fopen--skydive-0a2463.svg)](https://rikinshah787.github.io/open-skydive/)
 [![MCP](https://img.shields.io/badge/MCP-client%20%26%20server-8A2BE2.svg)](#skills-and-mcp)
 
-[Website](https://rikinshah787.github.io/open-skydive/) · [Quick start](#quick-start) · [Phone](#new-your-mac-on-your-phone) · [Decision model](#recommended-the-decision-model-jev) · [Live calls](#live-calls) · [Models](#choose-a-model) · [Benchmarks](#benchmarks) · [Architecture](#under-the-hood) · [Docs](#documentation)
+[Website](https://rikinshah787.github.io/open-skydive/) · [Quick start](#quick-start) · [Phone](#new-your-mac-on-your-phone) · [Linux](docs/linux.md) · [Decision model](#recommended-the-decision-model-jev) · [Live calls](#live-calls) · [Models](#choose-a-model) · [Benchmarks](#benchmarks) · [Architecture](#under-the-hood) · [Docs](#documentation)
 
 </div>
 
@@ -42,7 +44,7 @@ Turn it on in **Settings → Decision model (Jev)**: tick the box, paste the key
 
 ## Quick start
 
-You need macOS 12.3 or later and Rust 1.85 or later ([rustup.rs](https://rustup.rs)).
+You need macOS 12.3 or later and Rust 1.85 or later ([rustup.rs](https://rustup.rs)). On Linux, follow [docs/linux.md](docs/linux.md) for the extra setup.
 
 **See it first.** The demo needs no model and no API key:
 
@@ -409,7 +411,7 @@ Measured results are in [Benchmarks](#benchmarks); every run, with timings, is i
 
 Each turn is built from the newest instruction and the newest frames of the live feed (10 fps by default). The model's reply **streams**, and every tool call runs the moment its arguments are complete, while the model is still writing the rest. After each action the agent waits for the screen to settle before looking again. Models with native function calling use it; any other model can use Hermes-style `<tool_call>` tags, and text-only models can pair with a small vision model (“eyes”) that describes the screen.
 
-Tools: `click`, `move_mouse`, `drag`, `scroll`, `type_text`, `key`, `open_app`, `open_url`, `wait`, `annotate`, `clear_overlay`, `set_overlay_style`, `say`, `ask_user`, `reflex`, `done`, plus `use_skill` and any tools from connected MCP servers.
+Tools: `click`, `move_mouse`, `drag`, `scroll`, `type_text`, `key`, `open_app`, `open_url`, `wait`, `annotate`, `clear_overlay`, `set_overlay_style`, `say`, `ask_user`, `list_windows`, `reflex`, `done`, plus `use_skill` and any tools from connected MCP servers.
 
 </details>
 
@@ -423,7 +425,7 @@ A full-duplex session with a speech-to-speech model over a WebSocket, like a vid
 - **Your language.** Set `[realtime] language` (defaults to your voice language, else English) so an accent doesn't make it switch languages.
 - **Nothing stored.** Audio and frames pass through memory on their way to the socket.
 
-Supported: **Gemini Live** (`BidiGenerateContent`, default model `gemini-4-live`; tested against the live service) and **OpenAI Realtime** (default model `gpt-realtime`). Start it by turning on the microphone, or launch straight into a call with `--listen`.
+Supported: **Gemini Live** (`BidiGenerateContent`, default model `gemini-4-live`; tested against the live service) and **OpenAI Realtime** (default model `gpt-realtime-2.1`). Start it by turning on the microphone, or launch straight into a call with `--listen`.
 
 </details>
 
@@ -462,7 +464,7 @@ cargo run --release -- --bench-reflex --seconds 30    # the reflex engine plays 
 - **Speech to text:** on-device macOS Speech by default (no key, audio never leaves the Mac), or any OpenAI-compatible `/audio/transcriptions` server (OpenAI, Groq, a local Whisper).
 - **Early start:** audio is cut into phrases at natural pauses, and each phrase goes to the agent as soon as it is transcribed, so work starts while you are still talking.
 - **Instant intents:** short commands such as “stop”, “wait”, “go ahead” or “yes, send it” are recognised on the device and acted on immediately. Anything longer goes to the model as new direction.
-- **Spoken replies:** the system voice (`say`), or any OpenAI-compatible `/audio/speech` server. Echo of its own voice is filtered out of the microphone.
+- **Spoken replies:** the system voice (`say`), or any OpenAI-compatible `/audio/speech` server, such as Kokoro-FastAPI or LocalAI (OpenAI shuts down its own speech models on January 6, 2027). If the server fails, the system voice reads the reply. Echo of its own voice is filtered out of the microphone.
 
 </details>
 
@@ -501,19 +503,26 @@ cargo run --release -- --bench-reflex --seconds 30    # the reflex engine plays 
 | [Everything it does](docs/features.md) | Instant commands, guide mode, Telegram, the MCP server, private mode, link and key safety |
 | [Benchmarks](docs/benchmarks.md) | Every measurement, what didn't help, and the commands to reproduce them |
 | [MCP server](docs/mcp-server.md) | Letting Claude Code, Cursor and other agents drive Open Skydive |
+| [Linux (experimental)](docs/linux.md) | Hyprland setup, device access, the overlay window rule, what works and what is missing |
 
 ## Limitations
 
-- Built and tested on macOS only; Linux and Windows are untested.
+- Built and tested on macOS. Linux is experimental: on Hyprland (Wayland) it clicks, types, captures and notices takeover, but checked clicks, private mode, reflexes and other desktops are not there yet ([details](docs/linux.md)). Windows is untested.
 - Live mode is experimental and needs a realtime API key. Gemini Live is tested against the live service; OpenAI Realtime only against its documented message format. There is no acoustic echo cancellation yet, so on laptop speakers interrupting can take a moment; headphones make it instant.
 - Reflexes detect coloured targets; they are not general vision.
 - Results depend heavily on the model: small local models handle simple tasks, while larger models are far more reliable.
 
 ## Contributing
 
-Issues and pull requests are welcome, especially Linux and Windows support, acoustic echo cancellation for live mode, new skills, and benchmark results from other machines. Run `cargo test` and `cargo clippy --all-targets` before sending a change.
+Issues and pull requests are welcome, especially Windows support, more Linux desktops (see [docs/linux.md](docs/linux.md)), acoustic echo cancellation for live mode, new skills, and benchmark results from other machines. Run `cargo test` and `cargo clippy --all-targets` before sending a change.
 
 If Open Skydive is useful to you, a ⭐ helps other people find it.
+
+### Contributors
+
+- **[Satish Ramteare (@sramteare)](https://github.com/sramteare)**: Linux support ([#91–#97](https://github.com/Rikinshah787/open-skydive/pulls?q=is%3Apr+author%3Asramteare)): the uinput mouse and keyboard for Wayland, takeover, Esc Esc and the hotkey through evdev, screen capture with grim on Hyprland, sizing the overlay to the monitor, keeping the app's own windows out of captures, launching apps by their desktop entry, and the `linux` skill.
+
+Thank you! Every merged pull request gets a line here.
 
 ```sh
 cargo test                              # unit, protocol and streaming tests

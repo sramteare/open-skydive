@@ -49,7 +49,7 @@ struct HyprMonitor {
 /// would pick the wrong one). Prefer the steps whose logical size comes out as
 /// whole pixels, then the one closest to the printed scale; if no step fits,
 /// divide by the nearest 1/120 step.
-fn logical_size(w_px: f64, h_px: f64, scale: f64) -> (f64, f64) {
+pub(crate) fn logical_size(w_px: f64, h_px: f64, scale: f64) -> (f64, f64) {
     // Best candidate so far: (k, whole, distance to the printed scale).
     let mut best: Option<(i64, bool, f64)> = None;
     let base = (scale * 120.0).round() as i64;

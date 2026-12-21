@@ -44,6 +44,7 @@ mod ui;
 mod usage;
 mod voice;
 mod watch;
+mod windows;
 
 use std::sync::Arc;
 

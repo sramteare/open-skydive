@@ -14,6 +14,7 @@ Linux support was contributed by **[Satish Ramteare (@sramteare)](https://github
 | **Overlay** | Sized to that monitor's logical size. |
 | **Opening apps and links** | `open_app` finds the app's desktop entry, including snap and Flatpak apps, and reports when nothing launched. "Open this in Firefox" opens Firefox, not the default browser. |
 | **Skills** | A bundled `linux` skill: work out which desktop this is, never assume GNOME, leave tiling layouts alone, and search the web when stuck. |
+| **Window list** | `list_windows` reads `hyprctl` for monitors, workspaces (special ones included) and windows, and flags a full-screen window on a hidden special workspace. Read-only, so it works in guide mode. |
 
 ## Setup
 

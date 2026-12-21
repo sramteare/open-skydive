@@ -761,7 +761,7 @@ impl Agent {
             let active_skills = skills::active(&cfg.skills);
             let mut system = self.system_prompt(cfg, &brain_cfg, use_eyes);
             system.push_str(&extensions_prompt(&active_skills, false));
-            let mut specs = tools::specs();
+            let mut specs = tools::offered_specs();
             specs.extend(extension_specs(&active_skills));
             self.shared.set_status(Status::Thinking);
 
@@ -1123,6 +1123,12 @@ fn instructions(
             )
         };
         let coords = coordinate_rules(space, w, h);
+        let windows_hint = if crate::windows::available() {
+            "- On Linux, call list_windows instead of opening a terminal when you need to know which \
+             windows exist, where they are, or why one stays on top.\n"
+        } else {
+            ""
+        };
         // In a voice call every word is spoken and the next step waits for
         // it: announcing a step and then confirming it doubles the time and
         // sounds like the request read back. In chat, a line per turn is
@@ -1177,7 +1183,7 @@ fn instructions(
              - Before anything that sends a message/email/post, submits a form or payment, \
                makes a purchase, shares, or permanently deletes, set \"sensitive\": true and a \
                short \"reason\"; the user gets a few seconds to review.\n\
-             {finish}- Open Skydive's own control bar and overlay are not visible in the frames.\n\
+             {finish}{windows_hint}- Open Skydive's own control bar and overlay are not visible in the frames.\n\
              - Overlay colours can be changed with set_overlay_style when the user asks.\n\
              - For fast, repetitive visual reactions (games, \"click X whenever it appears\", \
                waiting for a button to appear and then clicking it) use reflex: it watches the \
@@ -2339,6 +2345,7 @@ impl Agent {
                 self.log("remember", note);
                 ok(&said)
             }
+            Action::ListWindows => ok(&crate::windows::report()),
             Action::AskUser { question } => {
                 self.reply(question);
                 Ok(("asked; waiting for the user's answer".into(), After::WaitUser))
@@ -3199,6 +3206,8 @@ mod guide_tests {
         assert!(!guided(&Action::Say { text: "hi".into() }));
         assert!(!guided(&Action::Done { summary: "ok".into() }));
         assert!(!guided(&Action::Wait { seconds: 1.0 }));
+        // Read-only: the answer is returned, not shown as a step.
+        assert!(!guided(&Action::ListWindows));
         let line = guide_line(&click, Some("link “View job”"));
         assert!(line.starts_with("shown, not done") && line.contains("click “View job”") && line.contains("circled"), "{line}");
         let dbl = Action::Click { at: None, button: "left".into(), clicks: 2, target: Some("Report.pdf".into()) };
@@ -3207,6 +3216,8 @@ mod guide_tests {
 
         let mut cfg = Config::default();
         let plain = instructions(&cfg, (1470, 956), (1280, 832), CoordinateSpace::Normalized1000, false, true);
+        // The list_windows hint follows availability, not just the OS.
+        assert_eq!(plain.contains("call list_windows"), crate::windows::available());
         assert!(!plain.contains("GUIDE MODE"));
         cfg.behavior.guide_mode = true;
         let guide = instructions(&cfg, (1470, 956), (1280, 832), CoordinateSpace::Normalized1000, false, true);
